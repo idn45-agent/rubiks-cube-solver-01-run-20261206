@@ -1,6 +1,6 @@
 // Two-phase Rubik's cube solver (Kociemba's algorithm), written from scratch.
-// Stage 1: single-axis search. Coordinates: twist, flip, slice (phase 1);
-// cornerPerm, UDEdgePerm, slicePerm (phase 2). Deterministic: node budgets only.
+// Stage 2: allocation-free search, six variants (3 axes x inverse), fallback-first
+// scheduling under one deterministic node budget. No clock, no randomness.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -45,14 +45,69 @@ function parseCube(s) {
   }
   return { cp, co, ep, eo };
 }
+function toFacelets(c) {
+  const out = new Array(54);
+  for (let i = 0; i < 6; i++) out[9 * i + 4] = FACES[i];
+  for (let i = 0; i < 8; i++) for (let n = 0; n < 3; n++) out[CF[i][(n + c.co[i]) % 3]] = CC[c.cp[i]][n];
+  for (let i = 0; i < 12; i++) for (let n = 0; n < 2; n++) out[EF[i][(n + c.eo[i]) % 2]] = EC[c.ep[i]][n];
+  return out.join('');
+}
+function invertCube(c) {
+  const cp = new Int8Array(8), co = new Int8Array(8), ep = new Int8Array(12), eo = new Int8Array(12);
+  for (let i = 0; i < 8; i++) { cp[c.cp[i]] = i; co[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { ep[c.ep[i]] = i; eo[c.ep[i]] = c.eo[i]; }
+  return { cp, co, ep, eo };
+}
+
+// ---- whole-cube rotations (axis variants) via facelet geometry ----
+const DIRV = [[0,1,0],[1,0,0],[0,0,1],[0,-1,0],[-1,0,0],[0,0,-1]]; // U R F D L B
+const CPOS = [[1,1,1],[-1,1,1],[-1,1,-1],[1,1,-1],[1,-1,1],[-1,-1,1],[-1,-1,-1],[1,-1,-1]];
+const CNORM = [[0,1,2],[0,2,4],[0,4,5],[0,5,1],[3,2,1],[3,4,2],[3,5,4],[3,1,5]];
+const EPOS = [[1,1,0],[0,1,1],[-1,1,0],[0,1,-1],[1,-1,0],[0,-1,1],[-1,-1,0],[0,-1,-1],[1,0,1],[-1,0,1],[-1,0,-1],[1,0,-1]];
+const ENORM = [[0,1],[0,2],[0,4],[0,5],[3,1],[3,2],[3,4],[3,5],[2,1],[2,4],[5,4],[5,1]];
+const FPOS = new Int8Array(54 * 3), FNORM = new Int8Array(54 * 3);
+{
+  const key2idx = new Map();
+  const put = (idx, p, nf) => {
+    FPOS[idx * 3] = p[0]; FPOS[idx * 3 + 1] = p[1]; FPOS[idx * 3 + 2] = p[2];
+    FNORM[idx * 3] = DIRV[nf][0]; FNORM[idx * 3 + 1] = DIRV[nf][1]; FNORM[idx * 3 + 2] = DIRV[nf][2];
+    key2idx.set(p.join(',') + '|' + DIRV[nf].join(','), idx);
+  };
+  for (let i = 0; i < 8; i++) for (let n = 0; n < 3; n++) put(CF[i][n], CPOS[i], CNORM[i][n]);
+  for (let i = 0; i < 12; i++) for (let n = 0; n < 2; n++) put(EF[i][n], EPOS[i], ENORM[i][n]);
+  for (let f = 0; f < 6; f++) put(9 * f + 4, DIRV[f], f);
+  var faceletIndex = (p, n) => key2idx.get(p.join(',') + '|' + n.join(','));
+}
+function makeRotation(fn) {
+  const P = new Int8Array(54), L = new Int8Array(6), Linv = new Int8Array(6);
+  for (let i = 0; i < 54; i++) {
+    const p = fn([FPOS[i * 3], FPOS[i * 3 + 1], FPOS[i * 3 + 2]]);
+    const n = fn([FNORM[i * 3], FNORM[i * 3 + 1], FNORM[i * 3 + 2]]);
+    P[i] = faceletIndex(p, n);
+  }
+  for (let f = 0; f < 6; f++) {
+    const d = fn(DIRV[f]);
+    for (let g = 0; g < 6; g++) if (DIRV[g][0] === d[0] && DIRV[g][1] === d[1] && DIRV[g][2] === d[2]) L[f] = g;
+    Linv[L[f]] = f;
+  }
+  return { P, L, Linv };
+}
+const ROT = [
+  { P: Int8Array.from({ length: 54 }, (_, i) => i), L: [0,1,2,3,4,5], Linv: [0,1,2,3,4,5] },
+  makeRotation(([x, y, z]) => [-y, x, z]),   // RL axis -> UD
+  makeRotation(([x, y, z]) => [x, -z, y]),   // FB axis -> UD
+];
+function rotateFacelets(s, rot) {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[rot.P[i]] = FACES[rot.L[FACES.indexOf(s[i])]];
+  return out.join('');
+}
 
 // ---- coordinate helpers ----
 const CNK = [];
 for (let n = 0; n < 13; n++) { CNK.push(new Int32Array(13)); for (let k = 0; k < 13; k++) CNK[n][k] = (k > n) ? 0 : (k === 0 || k === n) ? 1 : CNK[n-1][k-1] + CNK[n-1][k]; }
 const FACT = [1,1,2,6,24,120,720,5040,40320];
-function combIdx(p) { // p sorted positions of 4 items among 12 -> 0..494 (0 at {0,1,2,3})
-  return CNK[p[0]][1] + CNK[p[1]][2] + CNK[p[2]][3] + CNK[p[3]][4];
-}
+function combIdx(p) { return CNK[p[0]][1] + CNK[p[1]][2] + CNK[p[2]][3] + CNK[p[3]][4]; }
 function combDec(idx, out) {
   let s = idx;
   for (let k = 4; k >= 1; k--) {
@@ -61,7 +116,7 @@ function combDec(idx, out) {
     out[k - 1] = q; s -= CNK[q][k];
   }
 }
-function permRank(p, n) { // Lehmer rank of permutation p[0..n-1] of 0..n-1
+function permRank(p, n) {
   let r = 0;
   for (let i = 0; i < n; i++) { let c = 0; for (let j = i + 1; j < n; j++) if (p[j] < p[i]) c++; r += c * FACT[n - 1 - i]; }
   return r;
@@ -77,7 +132,7 @@ function permDec(rank, n, out) {
 }
 const twistGet = (co) => { let v = 0; for (let i = 0; i < 7; i++) v = v * 3 + co[i]; return v; };
 const flipGet = (eo) => { let v = 0; for (let i = 0; i < 11; i++) v = v * 2 + eo[i]; return v; };
-function sliceEdgesGet(ep, base) { // positions+perm of edges base..base+3 -> comb*24+perm (0..11879)
+function sliceEdgesGet(ep, base) {
   const pos = []; const val = [];
   for (let i = 0; i < 12; i++) if (ep[i] >= base && ep[i] < base + 4) { pos.push(i); val.push(ep[i] - base); }
   return combIdx(pos) * 24 + permRank(val, 4);
@@ -88,7 +143,6 @@ function sliceEdgesSet(ep, v, base) {
   for (let i = 0; i < 12; i++) ep[i] = -1;
   for (let i = 0; i < 4; i++) ep[pos[i]] = base + val[i];
 }
-// FRtoBR coordinate: slice edges (8..11) with slice==0 when they occupy positions 8..11.
 function frtobrGet(ep) {
   const pos = []; const val = [];
   for (let i = 0; i < 12; i++) if (ep[i] >= 8) { pos.push(i); val.push(ep[i] - 8); }
@@ -102,42 +156,33 @@ function frtobrSet(ep, v) {
   for (let i = 0; i < 12; i++) ep[i] = -1;
   for (let i = 0; i < 4; i++) ep[pos[i]] = 8 + val[i];
 }
-const cornerPermGet = (cp) => permRank(cp, 8);
-function cornerPermSet(cp, v) { permDec(v, 8, cp); }
-const udEdgeGet = (ep) => permRank(ep, 8); // ep[0..7] holds 0..7 in phase 2
-function udEdgeSet(ep, v) { permDec(v, 8, ep); for (let i = 8; i < 12; i++) ep[i] = i; }
-
-// packed decodes for merging eA/eB into UDEdgePerm at phase-2 entry
-const eAPos = new Int32Array(11880), eAVal = new Int32Array(11880);
-const eBPos = new Int32Array(11880), eBVal = new Int32Array(11880);
+const ePos = new Int32Array(11880), eVal = new Int32Array(11880);
 function buildEdgeDecodes() {
   const pos = [0,0,0,0], val = [0,0,0,0];
   for (let v = 0; v < 11880; v++) {
     combDec((v / 24) | 0, pos); permDec(v % 24, 4, val);
-    const pp = pos[0] | (pos[1] << 4) | (pos[2] << 8) | (pos[3] << 12);
-    const vv = val[0] | (val[1] << 2) | (val[2] << 4) | (val[3] << 6);
-    eAPos[v] = pp; eAVal[v] = vv; eBPos[v] = pp; eBVal[v] = vv;
+    ePos[v] = pos[0] | (pos[1] << 4) | (pos[2] << 8) | (pos[3] << 12);
+    eVal[v] = val[0] | (val[1] << 2) | (val[2] << 4) | (val[3] << 6);
   }
 }
 const ep8buf = new Int8Array(8);
 function mergeUD(eA, eB) {
-  let pp = eAPos[eA], vv = eAVal[eA];
+  let pp = ePos[eA], vv = eVal[eA];
   for (let i = 0; i < 4; i++) ep8buf[(pp >> (4 * i)) & 15] = (vv >> (2 * i)) & 3;
-  pp = eBPos[eB]; vv = eBVal[eB];
+  pp = ePos[eB]; vv = eVal[eB];
   for (let i = 0; i < 4; i++) ep8buf[(pp >> (4 * i)) & 15] = 4 + ((vv >> (2 * i)) & 3);
   return permRank(ep8buf, 8);
 }
 
-// ---- move tables ----
+// ---- tables ----
+const _tcp = new Int8Array(8), _tco = new Int8Array(8), _tep = new Int8Array(12), _teo = new Int8Array(12);
 function applyCorner(cp, co, f) {
-  const ncp = new Int8Array(8), nco = new Int8Array(8);
-  for (let t = 0; t < 8; t++) { const fr = MCP[f][t]; ncp[t] = cp[fr]; nco[t] = (co[fr] + MCO[f][t]) % 3; }
-  cp.set(ncp); co.set(nco);
+  for (let t = 0; t < 8; t++) { const fr = MCP[f][t]; _tcp[t] = cp[fr]; _tco[t] = (co[fr] + MCO[f][t]) % 3; }
+  cp.set(_tcp); co.set(_tco);
 }
 function applyEdge(ep, eo, f) {
-  const nep = new Int8Array(12), neo = new Int8Array(12);
-  for (let t = 0; t < 12; t++) { const fr = MEP[f][t]; nep[t] = ep[fr]; neo[t] = (eo[fr] + MEO[f][t]) % 2; }
-  ep.set(nep); eo.set(neo);
+  for (let t = 0; t < 12; t++) { const fr = MEP[f][t]; _tep[t] = ep[fr]; _teo[t] = (eo[fr] + MEO[f][t]) % 2; }
+  ep.set(_tep); eo.set(_teo);
 }
 function moveTable(size, setFn, getFn, corner) {
   const tab = new Int32Array(size * 18);
@@ -154,10 +199,37 @@ function moveTable(size, setFn, getFn, corner) {
   }
   return tab;
 }
+function permMoveTable(phase2Only, edge) {
+  const tab = new Int32Array(40320 * 18);
+  const p = new Int8Array(12), np = new Int8Array(12);
+  for (let v = 0; v < 40320; v++) {
+    permDec(v, 8, p);
+    for (let i = 8; i < 12; i++) p[i] = i;
+    for (let f = 0; f < 6; f++) {
+      const base = p.slice();
+      for (let k = 0; k < 3; k++) {
+        if (edge) { for (let t = 0; t < 12; t++) np[t] = base[MEP[f][t]]; }
+        else { for (let t = 0; t < 8; t++) np[t] = base[MCP[f][t]]; }
+        base.set(np);
+        if (!phase2Only || IS2[f * 3 + k]) tab[v * 18 + f * 3 + k] = permRank(base, 8);
+      }
+    }
+  }
+  return tab;
+}
 let twistM, flipM, frtobrM, cornerM, udM, eAM, eBM;
-let sliceTwistP, sliceFlipP, cornerSliceP, edgeSliceP;
+let sliceTwistP, sliceFlipP, cornerSliceP, edgeSliceP, twistFlipP;
 const MOVES2 = [0,1,2,4,7,9,10,11,13,16];
 const IS2 = new Uint8Array(18); for (const m of MOVES2) IS2[m] = 1;
+const NEXT1 = [], NEXT2 = [];
+for (let last = 0; last < 7; last++) {
+  const a = [], b = [];
+  for (let m = 0; m < 18; m++) {
+    const f = (m / 3) | 0;
+    if (last === 6 || (f !== last && f !== last - 3)) { a.push(m); if (IS2[m]) b.push(m); }
+  }
+  NEXT1.push(Int8Array.from(a)); NEXT2.push(Int8Array.from(b));
+}
 function bfs(size, moves, nextFn) {
   const dist = new Uint8Array(size).fill(255);
   const q = new Int32Array(size);
@@ -182,8 +254,8 @@ function initTables() {
     (cp, co, ep, eo, i) => { let t = i, par = 0; for (let k = 10; k >= 0; k--) { eo[k] = t % 2; par += eo[k]; t = (t / 2) | 0; } eo[11] = (2 - (par % 2)) % 2; },
     (cp, co, ep, eo) => flipGet(eo), false);
   frtobrM = moveTable(11880, (cp, co, ep, eo, i) => frtobrSet(ep, i), (cp, co, ep) => frtobrGet(ep), false);
-  cornerM = moveTable(40320, (cp, co, ep, eo, i) => cornerPermSet(cp, i), (cp) => cornerPermGet(cp), true);
-  udM = moveTable(40320, (cp, co, ep, eo, i) => udEdgeSet(ep, i), (cp, co, ep) => udEdgeGet(ep), false);
+  cornerM = permMoveTable(false, false);
+  udM = permMoveTable(true, true);
   eAM = moveTable(11880, (cp, co, ep, eo, i) => sliceEdgesSet(ep, i, 0), (cp, co, ep) => sliceEdgesGet(ep, 0), false);
   eBM = moveTable(11880, (cp, co, ep, eo, i) => sliceEdgesSet(ep, i, 4), (cp, co, ep) => sliceEdgesGet(ep, 4), false);
   const all = []; for (let m = 0; m < 18; m++) all.push(m);
@@ -195,6 +267,10 @@ function initTables() {
     const fl = (s / 495) | 0, sl = s % 495;
     return flipM[fl * 18 + m] * 495 + ((frtobrM[sl * 24 * 18 + m] / 24) | 0);
   });
+  twistFlipP = bfs(2187 * 2048, all, (s, m) => {
+    const tw = (s / 2048) | 0, fl = s % 2048;
+    return twistM[tw * 18 + m] * 2048 + flipM[fl * 18 + m];
+  });
   cornerSliceP = bfs(40320 * 24, MOVES2, (s, m) => {
     const c = (s / 24) | 0, sp = s % 24;
     return cornerM[c * 18 + m] * 24 + frtobrM[sp * 18 + m];
@@ -203,15 +279,6 @@ function initTables() {
     const e = (s / 24) | 0, sp = s % 24;
     return udM[e * 18 + m] * 24 + frtobrM[sp * 18 + m];
   });
-}
-const dist1 = (tw, fl, sl) => Math.max(sliceTwistP[tw * 495 + sl], sliceFlipP[fl * 495 + sl]);
-const dist2 = (c, e, sp) => Math.max(cornerSliceP[c * 24 + sp], edgeSliceP[e * 24 + sp]);
-
-// allowed moves after lastFace (6 = none): no same face twice; opposite faces only in U<D, R<L, F<B order
-function allowed(lastFace, m) {
-  if (lastFace === 6) return true;
-  const f = (m / 3) | 0;
-  return f !== lastFace && f !== lastFace - 3;
 }
 
 // merge adjacent same-face moves (and opposite-face commute cancellations)
@@ -224,7 +291,7 @@ function simplify(moves) {
       const f1 = (a[i] / 3) | 0, f2 = (a[i + 1] / 3) | 0;
       if (f1 === f2) {
         const p = (a[i] % 3 + 1 + a[i + 1] % 3 + 1) % 4;
-        if (p === 0) a.splice(i, 2); else a[i] = f1 * 3 + p - 1, a.splice(i + 1, 1);
+        if (p === 0) a.splice(i, 2); else { a[i] = f1 * 3 + p - 1; a.splice(i + 1, 1); }
         changed = true; break;
       }
       if (i + 2 < a.length) {
@@ -243,35 +310,50 @@ function simplify(moves) {
   return a;
 }
 
-// ---- search (single axis) ----
-function solveCube(cube, nodeBudget) {
+// ---- search core (allocation-free) ----
+// child buffers per depth (depth < 40, children <= 18)
+const bM = new Int32Array(40 * 18), bD = new Int32Array(40 * 18);
+const bTw = new Int32Array(40 * 18), bFl = new Int32Array(40 * 18), bFr = new Int32Array(40 * 18);
+const bC = new Int32Array(40 * 18), bEA = new Int32Array(40 * 18), bEB = new Int32Array(40 * 18);
+const bE = new Int32Array(40 * 18), bSp = new Int32Array(40 * 18);
+
+// Runs one variant. state: {bestLen, bestMoves} in the ORIGINAL cube frame;
+// mapBack(movesInVariantFrame) -> moves in original frame. Returns nodes used.
+function runVariant(cube, budget, state, mapBack, firstOnly) {
+  const twM = twistM, flM = flipM, frM = frtobrM, cM = cornerM, uM = udM, eaM = eAM, ebM = eBM;
+  const stP = sliceTwistP, sfP = sliceFlipP, tfP = twistFlipP, csP = cornerSliceP, esP = edgeSliceP;
   const tw0 = twistGet(cube.co), fl0 = flipGet(cube.eo), fr0 = frtobrGet(cube.ep);
   const sl0 = (fr0 / 24) | 0;
-  const cp0 = cornerPermGet(cube.cp);
+  const cp0 = permRank(cube.cp, 8);
   const eA0 = sliceEdgesGet(cube.ep, 0), eB0 = sliceEdgesGet(cube.ep, 4);
   const path = new Int8Array(64);
-  let best = null, bestLen = 99, nodes = 0, stop = false;
+  let nodes = 0, stop = false;
 
   function phase2(depth, rem, c, e, sp, lastFace) {
-    if (++nodes > nodeBudget) { stop = true; return false; }
-    const d = dist2(c, e, sp);
+    if (++nodes > budget) { stop = true; return false; }
+    const a = csP[c * 24 + sp], b = esP[e * 24 + sp];
+    const d = a > b ? a : b;
     if (d > rem) return false;
     if (rem === 0) return d === 0;
-    // collect children ordered by dist2
-    const ch = [];
-    for (let i = 0; i < 10; i++) {
-      const m = MOVES2[i];
-      if (!allowed(lastFace, m)) continue;
-      const nc = cornerM[c * 18 + m], ne = udM[e * 18 + m], nsp = frtobrM[sp * 18 + m];
-      const nd = dist2(nc, ne, nsp);
+    const nx = NEXT2[lastFace];
+    const off = depth * 18;
+    let cnt = 0;
+    for (let i = 0; i < nx.length; i++) {
+      const m = nx[i];
+      const nc = cM[c * 18 + m], ne = uM[e * 18 + m], nsp = frM[sp * 18 + m];
+      const na = csP[nc * 24 + nsp], nb = esP[ne * 24 + nsp];
+      const nd = na > nb ? na : nb;
       if (nd > rem - 1) continue;
-      ch.push([nd, m, nc, ne, nsp]);
+      bM[off + cnt] = m; bD[off + cnt] = nd; bC[off + cnt] = nc; bE[off + cnt] = ne; bSp[off + cnt] = nsp;
+      cnt++;
     }
-    ch.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
-    for (const [, m, nc, ne, nsp] of ch) {
-      path[depth] = m;
-      if (phase2(depth + 1, rem - 1, nc, ne, nsp, (m / 3) | 0)) return true;
-      if (stop) return false;
+    for (let dv = 0; dv < rem; dv++) {
+      for (let i = 0; i < cnt; i++) {
+        if (bD[off + i] !== dv) continue;
+        path[depth] = bM[off + i];
+        if (phase2(depth + 1, rem - 1, bC[off + i], bE[off + i], bSp[off + i], (bM[off + i] / 3) | 0)) return true;
+        if (stop) return false;
+      }
     }
     return false;
   }
@@ -279,54 +361,133 @@ function solveCube(cube, nodeBudget) {
   function startPhase2(d1, c, fr, eA, eB) {
     const sp = fr % 24;
     const e = mergeUD(eA, eB);
-    const d2min = dist2(c, e, sp);
-    for (let d2 = d2min; d1 + d2 < bestLen && !stop; d2++) {
+    const a = csP[c * 24 + sp], b = esP[e * 24 + sp];
+    const d2min = a > b ? a : b;
+    for (let d2 = d2min; d1 + d2 < state.bestLen && !stop; d2++) {
       if (phase2(d1, d2, c, e, sp, 6)) {
-        const sol = simplify(Array.from(path.subarray(0, d1 + d2)));
-        if (sol.length < bestLen) { best = sol; bestLen = sol.length; }
+        const sol = mapBack(simplify(Array.from(path.subarray(0, d1 + d2))));
+        if (sol.length < state.bestLen) {
+          state.bestLen = sol.length;
+          state.bestMoves = sol;
+          if (firstOnly) stop = true;
+        }
         return;
       }
     }
   }
 
-  function phase1(depth, rem, tw, fl, sl, fr, c, eA, eB, lastFace) {
-    if (++nodes > nodeBudget) { stop = true; return; }
-    const d = dist1(tw, fl, sl);
+  function phase1(depth, rem, tw, fl, fr, c, eA, eB, lastFace) {
+    if (++nodes > budget) { stop = true; return; }
+    const sl = (fr / 24) | 0;
+    let d = stP[tw * 495 + sl];
+    const d2 = sfP[fl * 495 + sl]; if (d2 > d) d = d2;
+    const d3 = tfP[tw * 2048 + fl]; if (d3 > d) d = d3;
     if (d > rem) return;
     if (rem === 0) {
       if (d === 0 && (depth === 0 || !IS2[path[depth - 1]])) startPhase2(depth, c, fr, eA, eB);
       return;
     }
-    const ch = [];
-    for (let m = 0; m < 18; m++) {
-      if (!allowed(lastFace, m)) continue;
+    const nx = NEXT1[lastFace];
+    const off = depth * 18;
+    let cnt = 0;
+    for (let i = 0; i < nx.length; i++) {
+      const m = nx[i];
       if (d === 0 && IS2[m]) continue;
-      const ntw = twistM[tw * 18 + m], nfl = flipM[fl * 18 + m];
-      const nfr = frtobrM[fr * 18 + m], nsl = (nfr / 24) | 0;
-      const nd = dist1(ntw, nfl, nsl);
+      const ntw = twM[tw * 18 + m], nfl = flM[fl * 18 + m], nfr = frM[fr * 18 + m];
+      const nsl = (nfr / 24) | 0;
+      let nd = stP[ntw * 495 + nsl];
+      const nd2 = sfP[nfl * 495 + nsl]; if (nd2 > nd) nd = nd2;
+      const nd3 = tfP[ntw * 2048 + nfl]; if (nd3 > nd) nd = nd3;
       if (nd > rem - 1) continue;
-      ch.push([nd, m, ntw, nfl, nsl, nfr, cornerM[c * 18 + m], eAM[eA * 18 + m], eBM[eB * 18 + m]]);
+      bM[off + cnt] = m; bD[off + cnt] = nd; bTw[off + cnt] = ntw; bFl[off + cnt] = nfl; bFr[off + cnt] = nfr;
+      bC[off + cnt] = cM[c * 18 + m]; bEA[off + cnt] = eaM[eA * 18 + m]; bEB[off + cnt] = ebM[eB * 18 + m];
+      cnt++;
     }
-    ch.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
-    for (const [, m, ntw, nfl, nsl, nfr, nc, neA, neB] of ch) {
-      path[depth] = m;
-      phase1(depth + 1, rem - 1, ntw, nfl, nsl, nfr, nc, neA, neB, (m / 3) | 0);
-      if (stop) return;
+    for (let dv = 0; dv < rem; dv++) {
+      for (let i = 0; i < cnt; i++) {
+        if (bD[off + i] !== dv) continue;
+        path[depth] = bM[off + i];
+        phase1(depth + 1, rem - 1, bTw[off + i], bFl[off + i], bFr[off + i], bC[off + i], bEA[off + i], bEB[off + i], (bM[off + i] / 3) | 0);
+        if (stop) return;
+      }
     }
   }
 
-  const lb1 = dist1(tw0, fl0, sl0);
-  for (let d1 = lb1; d1 < bestLen && !stop; d1++) phase1(0, d1, tw0, fl0, sl0, fr0, cp0, eA0, eB0, 6);
-  return { moves: best ?? [], nodes };
+  let lb1 = stP[tw0 * 495 + sl0];
+  const l2 = sfP[fl0 * 495 + sl0]; if (l2 > lb1) lb1 = l2;
+  const l3 = tfP[tw0 * 2048 + fl0]; if (l3 > lb1) lb1 = l3;
+  for (let d1 = lb1; d1 < state.bestLen && !stop; d1++) phase1(0, d1, tw0, fl0, fr0, cp0, eA0, eB0, 6);
+  return nodes;
 }
 
+function variantLb1(cube) {
+  const tw = twistGet(cube.co), fl = flipGet(cube.eo), sl = (frtobrGet(cube.ep) / 24) | 0;
+  let d = sliceTwistP[tw * 495 + sl];
+  const d2 = sliceFlipP[fl * 495 + sl]; if (d2 > d) d = d2;
+  const d3 = twistFlipP[tw * 2048 + fl]; if (d3 > d) d = d3;
+  return d;
+}
+
+function buildVariants(cube) {
+  const facelets = toFacelets(cube);
+  const invFacelets = toFacelets(invertCube(cube));
+  const variants = [];
+  for (let axis = 0; axis < 3; axis++) {
+    for (let inv = 0; inv < 2; inv++) {
+      const rot = ROT[axis];
+      const vc = parseCube(rotateFacelets(inv ? invFacelets : facelets, rot));
+      const mapBack = (moves) => {
+        let out = moves.map((m) => rot.Linv[(m / 3) | 0] * 3 + (m % 3));
+        if (inv) out = out.reverse().map((m) => ((m / 3) | 0) * 3 + (2 - (m % 3)));
+        return simplify(out);
+      };
+      variants.push({ cube: vc, mapBack, lb1: variantLb1(vc), axis, inv });
+    }
+  }
+  variants.sort((a, b) => a.lb1 - b.lb1 || a.axis - b.axis || a.inv - b.inv);
+  return variants;
+}
+
+const TOTAL_BUDGET = 60000000; // nodes across all cubes (calibrated in stage 3)
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 initTables();
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+const jobs = ids.map((id) => {
   const cube = parseCube(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
-  const { moves } = solveCube(cube, 4000000);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+  const variants = buildVariants(cube);
+  const lbTotal = Math.max(...variants.map((v) => v.lb1));
+  return { id, variants, lbTotal, state: { bestLen: 99, bestMoves: [] } };
+});
+// Fallback: a valid solution for every cube before any optimisation.
+let spent = 0;
+for (const job of jobs) {
+  const v = job.variants[0];
+  spent += runVariant(v.cube, 3000000, job.state, v.mapBack, true);
+}
+// Optimisation passes: pass 1 equal shares, pass 2 by remaining gap.
+function optimisePass(budget, weightFn) {
+  const weights = jobs.map(weightFn);
+  const wSum = weights.reduce((a, b) => a + b, 0);
+  if (wSum <= 0) return budget;
+  let left = budget;
+  jobs.forEach((job, ji) => {
+    if (weights[ji] <= 0) return;
+    let share = Math.floor(budget * weights[ji] / wSum);
+    const vs = job.variants;
+    for (let vi = 0; vi < vs.length && share > 0; vi++) {
+      const vShare = Math.ceil(share / (vs.length - vi));
+      const used = runVariant(vs[vi].cube, vShare, job.state, vs[vi].mapBack, false);
+      share -= used; left -= used;
+    }
+  });
+  return left;
+}
+let remaining = TOTAL_BUDGET - spent;
+remaining = optimisePass(Math.floor(remaining * 0.55), (job) => (job.state.bestLen > job.lbTotal ? 1 : 0));
+optimisePass(remaining, (job) => Math.max(0, job.state.bestLen - job.lbTotal));
+for (const job of jobs) {
+  mkdirSync(join(O, job.id), { recursive: true });
+  writeFileSync(join(O, job.id, 'solution.txt'), job.state.bestMoves.map(moveName).join(' ') + '\n');
 }
