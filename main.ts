@@ -217,8 +217,71 @@ function permMoveTable(phase2Only, edge) {
   }
   return tab;
 }
-let twistM, flipM, frtobrM, cornerM, udM, eAM, eBM;
-let sliceTwistP, sliceFlipP, cornerSliceP, edgeSliceP, twistFlipP;
+let twistM, flipM, frtobrM, cornerM, udM, eAM, eBM, sliceM, stMove, sfMove;
+let sliceTwistP, sliceFlipP, cornerSliceP, edgeSliceP, twistFlipP, cornerDistP, cornerDist2P;
+// Meet-in-the-middle balls: exact distances near the goals, in hash tables.
+let ball1Keys, ball1Dist, ball1Mask; // phase 1: key = tw*1013760 + fl*495 + sl
+let ball2Keys, ball2Dist, ball2Mask; // phase 2: key = c*967680 + e*24 + sp
+function ball1Lookup(key) {
+  let h = (Math.imul(key, 2654435761) >>> 0) & ball1Mask;
+  while (true) {
+    const k = ball1Keys[h];
+    if (k === -1) return -1;
+    if (k === key) return ball1Dist[h];
+    h = (h + 1) & ball1Mask;
+  }
+}
+function ball2Lookup(key) {
+  let h = ((Math.imul(key % 4294967296, 2654435761) ^ Math.imul((key / 4294967296) | 0, 2246822519)) >>> 0) & ball2Mask;
+  while (true) {
+    const k = ball2Keys[h];
+    if (k === -1) return -1;
+    if (k === key) return ball2Dist[h];
+    h = (h + 1) & ball2Mask;
+  }
+}
+function buildBalls() {
+  // Phase-1 ball to depth 6 around (tw,fl,sl) = (0,0,0)
+  const S1 = 1 << 22;
+  ball1Keys = new Int32Array(S1).fill(-1); ball1Dist = new Uint8Array(S1); ball1Mask = S1 - 1;
+  const ins1 = (key, d) => {
+    let h = (Math.imul(key, 2654435761) >>> 0) & ball1Mask;
+    while (ball1Keys[h] !== -1) { if (ball1Keys[h] === key) return false; h = (h + 1) & ball1Mask; }
+    ball1Keys[h] = key; ball1Dist[h] = d; return true;
+  };
+  let frontier = [0]; ins1(0, 0);
+  for (let d = 1; d <= 6; d++) {
+    const next = [];
+    for (const key of frontier) {
+      const tw = (key / 1013760) | 0, fl = ((key % 1013760) / 495) | 0, sl = key % 495;
+      for (let m = 0; m < 18; m++) {
+        const nk = twistM[tw * 18 + m] * 1013760 + flipM[fl * 18 + m] * 495 + sliceM[sl * 18 + m];
+        if (ins1(nk, d)) next.push(nk);
+      }
+    }
+    frontier = next;
+  }
+  // Phase-2 ball to depth 8 around (c,e,sp) = (0,0,0)
+  const S2 = 1 << 23;
+  ball2Keys = new Float64Array(S2).fill(-1); ball2Dist = new Uint8Array(S2); ball2Mask = S2 - 1;
+  const ins2 = (key, d) => {
+    let h = ((Math.imul(key % 4294967296, 2654435761) ^ Math.imul((key / 4294967296) | 0, 2246822519)) >>> 0) & ball2Mask;
+    while (ball2Keys[h] !== -1) { if (ball2Keys[h] === key) return false; h = (h + 1) & ball2Mask; }
+    ball2Keys[h] = key; ball2Dist[h] = d; return true;
+  };
+  let fc = [0], fe = [0], fs = [0]; ins2(0, 0);
+  for (let d = 1; d <= 6; d++) {
+    const nc = [], ne = [], ns = [];
+    for (let i = 0; i < fc.length; i++) {
+      const c = fc[i], e = fe[i], sp = fs[i];
+      for (const m of MOVES2) {
+        const c2 = cornerM[c * 18 + m], e2 = udM[e * 18 + m], s2 = frtobrM[sp * 18 + m];
+        if (ins2(c2 * 967680 + e2 * 24 + s2, d)) { nc.push(c2); ne.push(e2); ns.push(s2); }
+      }
+    }
+    fc = nc; fe = ne; fs = ns;
+  }
+}
 const MOVES2 = [0,1,2,4,7,9,10,11,13,16];
 const IS2 = new Uint8Array(18); for (const m of MOVES2) IS2[m] = 1;
 const NEXT1 = [], NEXT2 = [];
@@ -230,10 +293,10 @@ for (let last = 0; last < 7; last++) {
   }
   NEXT1.push(Int8Array.from(a)); NEXT2.push(Int8Array.from(b));
 }
-function bfs(size, moves, nextFn) {
+function bfs(size, moves, nextFn, start = 0) {
   const dist = new Uint8Array(size).fill(255);
   const q = new Int32Array(size);
-  dist[0] = 0; q[0] = 0;
+  dist[start] = 0; q[0] = start;
   let head = 0, tail = 1;
   while (head < tail) {
     const s = q[head++];
@@ -242,6 +305,30 @@ function bfs(size, moves, nextFn) {
       const t = nextFn(s, moves[i]);
       if (dist[t] === 255) { dist[t] = d; q[tail++] = t; }
     }
+  }
+  return dist;
+}
+// BFS over a product of two coordinates (state = a*sizeB + b), inline loops.
+function productBfs(sizeA, tabA, sizeB, tabB, moves, start = 0) {
+  const size = sizeA * sizeB;
+  const dist = new Uint8Array(size).fill(255);
+  let frontier = new Int32Array(size);
+  let next = new Int32Array(size);
+  dist[start] = 0; frontier[0] = start;
+  let fLen = 1;
+  for (let d = 1; fLen > 0; d++) {
+    let nLen = 0;
+    for (let i = 0; i < fLen; i++) {
+      const st = frontier[i];
+      const a = (st / sizeB) | 0, b = st - a * sizeB;
+      const a18 = a * 18, b18 = b * 18;
+      for (let j = 0; j < moves.length; j++) {
+        const m = moves[j];
+        const ns = tabA[a18 + m] * sizeB + tabB[b18 + m];
+        if (dist[ns] === 255) { dist[ns] = d; next[nLen++] = ns; }
+      }
+    }
+    const tmp = frontier; frontier = next; next = tmp; fLen = nLen;
   }
   return dist;
 }
@@ -259,26 +346,26 @@ function initTables() {
   eAM = moveTable(11880, (cp, co, ep, eo, i) => sliceEdgesSet(ep, i, 0), (cp, co, ep) => sliceEdgesGet(ep, 0), false);
   eBM = moveTable(11880, (cp, co, ep, eo, i) => sliceEdgesSet(ep, i, 4), (cp, co, ep) => sliceEdgesGet(ep, 4), false);
   const all = []; for (let m = 0; m < 18; m++) all.push(m);
-  sliceTwistP = bfs(2187 * 495, all, (s, m) => {
-    const tw = (s / 495) | 0, sl = s % 495;
-    return twistM[tw * 18 + m] * 495 + ((frtobrM[sl * 24 * 18 + m] / 24) | 0);
-  });
-  sliceFlipP = bfs(2048 * 495, all, (s, m) => {
-    const fl = (s / 495) | 0, sl = s % 495;
-    return flipM[fl * 18 + m] * 495 + ((frtobrM[sl * 24 * 18 + m] / 24) | 0);
-  });
-  twistFlipP = bfs(2187 * 2048, all, (s, m) => {
-    const tw = (s / 2048) | 0, fl = s % 2048;
-    return twistM[tw * 18 + m] * 2048 + flipM[fl * 18 + m];
-  });
-  cornerSliceP = bfs(40320 * 24, MOVES2, (s, m) => {
-    const c = (s / 24) | 0, sp = s % 24;
-    return cornerM[c * 18 + m] * 24 + frtobrM[sp * 18 + m];
-  });
-  edgeSliceP = bfs(40320 * 24, MOVES2, (s, m) => {
-    const e = (s / 24) | 0, sp = s % 24;
-    return udM[e * 18 + m] * 24 + frtobrM[sp * 18 + m];
-  });
+  sliceM = new Int32Array(495 * 18);
+  for (let s = 0; s < 495; s++) for (let m = 0; m < 18; m++) sliceM[s * 18 + m] = (frtobrM[s * 24 * 18 + m] / 24) | 0;
+  sliceTwistP = productBfs(2187, twistM, 495, sliceM, all);
+  sliceFlipP = productBfs(2048, flipM, 495, sliceM, all);
+  twistFlipP = productBfs(2187, twistM, 2048, flipM, all);
+  stMove = new Uint8Array(2187 * 495 * 18);
+  for (let tw = 0; tw < 2187; tw++) for (let sl = 0; sl < 495; sl++) {
+    const base = (tw * 495 + sl) * 18;
+    for (let m = 0; m < 18; m++) stMove[base + m] = sliceTwistP[twistM[tw * 18 + m] * 495 + sliceM[sl * 18 + m]];
+  }
+  sfMove = new Uint8Array(2048 * 495 * 18);
+  for (let fl = 0; fl < 2048; fl++) for (let sl = 0; sl < 495; sl++) {
+    const base = (fl * 495 + sl) * 18;
+    for (let m = 0; m < 18; m++) sfMove[base + m] = sliceFlipP[flipM[fl * 18 + m] * 495 + sliceM[sl * 18 + m]];
+  }
+  cornerSliceP = productBfs(40320, cornerM, 24, frtobrM, MOVES2);
+  edgeSliceP = productBfs(40320, udM, 24, frtobrM, MOVES2);
+  cornerDistP = bfs(40320, all, (s, m) => cornerM[s * 18 + m]);
+  cornerDist2P = bfs(40320, MOVES2, (s, m) => cornerM[s * 18 + m]);
+  buildBalls();
 }
 
 // merge adjacent same-face moves (and opposite-face commute cancellations)
@@ -319,20 +406,34 @@ const bE = new Int32Array(40 * 18), bSp = new Int32Array(40 * 18);
 
 // Runs one variant. state: {bestLen, bestMoves} in the ORIGINAL cube frame;
 // mapBack(movesInVariantFrame) -> moves in original frame. Returns nodes used.
-function runVariant(cube, budget, state, mapBack, firstOnly) {
-  const twM = twistM, flM = flipM, frM = frtobrM, cM = cornerM, uM = udM, eaM = eAM, ebM = eBM;
-  const stP = sliceTwistP, sfP = sliceFlipP, tfP = twistFlipP, csP = cornerSliceP, esP = edgeSliceP;
+// Phase-1 leaves are buffered and their phase-2 searches run in order of the
+// phase-2 lower bound, so the budget reaches the most promising leaves first.
+const LEAF_CAP = 8192;
+const leafC = new Int32Array(LEAF_CAP), leafE = new Int32Array(LEAF_CAP);
+const leafSp = new Int32Array(LEAF_CAP), leafD2 = new Int32Array(LEAF_CAP);
+const leafPath = new Int8Array(LEAF_CAP * 24);
+const leafOrd = new Int32Array(LEAF_CAP);
+function runVariant(cube, budget, state, mapBack, firstOnly, d1From, d1To) {
+  const twM = twistM, flM = flipM, frM = frtobrM, cM = cornerM, uM = udM, eaM = eAM, ebM = eBM, slM = sliceM;
+  const stP = sliceTwistP, sfP = sliceFlipP, tfP = twistFlipP, csP = cornerSliceP, esP = edgeSliceP, cd2P = cornerDist2P, stMv = stMove, sfMv = sfMove;
   const tw0 = twistGet(cube.co), fl0 = flipGet(cube.eo), fr0 = frtobrGet(cube.ep);
   const sl0 = (fr0 / 24) | 0;
   const cp0 = permRank(cube.cp, 8);
   const eA0 = sliceEdgesGet(cube.ep, 0), eB0 = sliceEdgesGet(cube.ep, 4);
   const path = new Int8Array(64);
-  let nodes = 0, stop = false;
+  let nodes = 0, stop = false, leafCnt = 0, curD1 = 0, leafLimit = Infinity, leafStop = false, minLeafTot = 99;
 
-  function phase2(depth, rem, c, e, sp, lastFace) {
-    if (++nodes > budget) { stop = true; return false; }
+  function h2(c, e, sp) {
     const a = csP[c * 24 + sp], b = esP[e * 24 + sp];
     const d = a > b ? a : b;
+    if (d > 8) return d;
+    const bd = ball2Lookup(c * 967680 + e * 24 + sp);
+    return bd > d ? bd : d;
+  }
+  function phase2(depth, rem, c, e, sp, lastFace) {
+    if (++nodes > budget) { stop = true; return false; }
+    if (nodes > leafLimit) { leafStop = true; return false; }
+    const d = h2(c, e, sp);
     if (d > rem) return false;
     if (rem === 0) return d === 0;
     const nx = NEXT2[lastFace];
@@ -340,94 +441,169 @@ function runVariant(cube, budget, state, mapBack, firstOnly) {
     let cnt = 0;
     for (let i = 0; i < nx.length; i++) {
       const m = nx[i];
-      const nc = cM[c * 18 + m], ne = uM[e * 18 + m], nsp = frM[sp * 18 + m];
-      const na = csP[nc * 24 + nsp], nb = esP[ne * 24 + nsp];
-      const nd = na > nb ? na : nb;
+      const nc = cM[c * 18 + m], nsp = frM[sp * 18 + m];
+      let nd = csP[nc * 24 + nsp];
       if (nd > rem - 1) continue;
-      bM[off + cnt] = m; bD[off + cnt] = nd; bC[off + cnt] = nc; bE[off + cnt] = ne; bSp[off + cnt] = nsp;
-      cnt++;
-    }
-    for (let dv = 0; dv < rem; dv++) {
-      for (let i = 0; i < cnt; i++) {
-        if (bD[off + i] !== dv) continue;
-        path[depth] = bM[off + i];
-        if (phase2(depth + 1, rem - 1, bC[off + i], bE[off + i], bSp[off + i], (bM[off + i] / 3) | 0)) return true;
-        if (stop) return false;
+      const ne = uM[e * 18 + m];
+      const nb = esP[ne * 24 + nsp];
+      if (nb > rem - 1) continue;
+      if (nb > nd) nd = nb;
+      if (nd <= 8) {
+        const bd = ball2Lookup(nc * 967680 + ne * 24 + nsp);
+        if (bd > nd) nd = bd;
+        if (nd > rem - 1) continue;
       }
+      // insertion into sorted position by nd
+      let j = cnt++;
+      while (j > 0 && bD[off + j - 1] > nd) {
+        bM[off + j] = bM[off + j - 1]; bD[off + j] = bD[off + j - 1];
+        bC[off + j] = bC[off + j - 1]; bE[off + j] = bE[off + j - 1]; bSp[off + j] = bSp[off + j - 1];
+        j--;
+      }
+      bM[off + j] = m; bD[off + j] = nd; bC[off + j] = nc; bE[off + j] = ne; bSp[off + j] = nsp;
+    }
+    for (let i = 0; i < cnt; i++) {
+      path[depth] = bM[off + i];
+      if (phase2(depth + 1, rem - 1, bC[off + i], bE[off + i], bSp[off + i], (bM[off + i] / 3) | 0)) return true;
+      if (stop || leafStop) return false;
     }
     return false;
   }
 
-  function startPhase2(d1, c, fr, eA, eB) {
-    const sp = fr % 24;
-    const e = mergeUD(eA, eB);
-    const a = csP[c * 24 + sp], b = esP[e * 24 + sp];
-    const d2min = a > b ? a : b;
-    for (let d2 = d2min; d1 + d2 < state.bestLen && !stop; d2++) {
-      if (phase2(d1, d2, c, e, sp, 6)) {
-        const sol = mapBack(simplify(Array.from(path.subarray(0, d1 + d2))));
-        if (sol.length < state.bestLen) {
-          state.bestLen = sol.length;
-          state.bestMoves = sol;
-          if (firstOnly) stop = true;
+  function processLeaves() {
+    if (leafCnt === 0) return;
+    // counting sort leaf indices by d2min (0..24)
+    const cntB = new Int32Array(25);
+    for (let i = 0; i < leafCnt; i++) cntB[leafD2[i]]++;
+    let sum = 0;
+    for (let d = 0; d < 25; d++) { const t = cntB[d]; cntB[d] = sum; sum += t; }
+    for (let i = 0; i < leafCnt; i++) leafOrd[cntB[leafD2[i]]++] = i;
+    for (let oi = 0; oi < leafCnt && !stop; oi++) {
+      const li = leafOrd[oi];
+      const d2min = leafD2[li];
+      if (curD1 + d2min >= state.bestLen) break;
+      for (let k = 0; k < curD1; k++) path[k] = leafPath[li * 24 + k];
+      leafLimit = nodes + 250000; leafStop = false;
+      for (let d2 = d2min; curD1 + d2 < state.bestLen && !stop && !leafStop; d2++) {
+        if (phase2(curD1, d2, leafC[li], leafE[li], leafSp[li], 6)) {
+          const sol = mapBack(simplify(Array.from(path.subarray(0, curD1 + d2))));
+          if (sol.length < state.bestLen) {
+            state.bestLen = sol.length;
+            state.bestMoves = sol;
+            if (firstOnly) stop = true;
+          }
+          break;
         }
-        return;
       }
     }
+    leafCnt = 0;
+  }
+
+  function addLeaf(c, fr, eA, eB) {
+    if (eA < 0) {
+      eA = eA0; eB = eB0;
+      for (let k = 0; k < curD1; k++) { const m = path[k]; eA = eaM[eA * 18 + m]; eB = ebM[eB * 18 + m]; }
+    }
+    const sp = fr % 24;
+    const e = mergeUD(eA, eB);
+    const d2min = h2(c, e, sp);
+    if (curD1 + d2min < minLeafTot) minLeafTot = curD1 + d2min;
+    if (curD1 + d2min >= state.bestLen) return;
+    const li = leafCnt++;
+    leafC[li] = c; leafE[li] = e; leafSp[li] = sp; leafD2[li] = d2min;
+    for (let k = 0; k < curD1; k++) leafPath[li * 24 + k] = path[k];
+    if (leafCnt >= LEAF_CAP) processLeaves();
   }
 
   function phase1(depth, rem, tw, fl, fr, c, eA, eB, lastFace) {
     if (++nodes > budget) { stop = true; return; }
-    const sl = (fr / 24) | 0;
-    let d = stP[tw * 495 + sl];
-    const d2 = sfP[fl * 495 + sl]; if (d2 > d) d = d2;
-    const d3 = tfP[tw * 2048 + fl]; if (d3 > d) d = d3;
-    if (d > rem) return;
+    if (depth === 8 && eA < 0) {
+      eA = eA0; eB = eB0;
+      for (let k = 0; k < 8; k++) { const m = path[k]; eA = eaM[eA * 18 + m]; eB = ebM[eB * 18 + m]; }
+    }
     if (rem === 0) {
-      if (d === 0 && (depth === 0 || !IS2[path[depth - 1]])) startPhase2(depth, c, fr, eA, eB);
+      if (tw === 0 && fl === 0 && fr < 24 && (depth === 0 || !IS2[path[depth - 1]])) addLeaf(c, fr, eA, eB);
       return;
     }
+    const sl = (fr / 24) | 0;
+    const d = (tw === 0 && fl === 0 && sl === 0) ? 0 : 1;
     const nx = NEXT1[lastFace];
+    const bl = state.bestLen;
+    const stBase = (tw * 495 + sl) * 18, sfBase = (fl * 495 + sl) * 18;
     const off = depth * 18;
     let cnt = 0;
     for (let i = 0; i < nx.length; i++) {
       const m = nx[i];
       if (d === 0 && IS2[m]) continue;
-      const ntw = twM[tw * 18 + m], nfl = flM[fl * 18 + m], nfr = frM[fr * 18 + m];
-      const nsl = (nfr / 24) | 0;
-      let nd = stP[ntw * 495 + nsl];
-      const nd2 = sfP[nfl * 495 + nsl]; if (nd2 > nd) nd = nd2;
-      const nd3 = tfP[ntw * 2048 + nfl]; if (nd3 > nd) nd = nd3;
+      let nd = stMv[stBase + m];
       if (nd > rem - 1) continue;
-      bM[off + cnt] = m; bD[off + cnt] = nd; bTw[off + cnt] = ntw; bFl[off + cnt] = nfl; bFr[off + cnt] = nfr;
-      bC[off + cnt] = cM[c * 18 + m]; bEA[off + cnt] = eaM[eA * 18 + m]; bEB[off + cnt] = ebM[eB * 18 + m];
-      cnt++;
-    }
-    for (let dv = 0; dv < rem; dv++) {
-      for (let i = 0; i < cnt; i++) {
-        if (bD[off + i] !== dv) continue;
-        path[depth] = bM[off + i];
-        phase1(depth + 1, rem - 1, bTw[off + i], bFl[off + i], bFr[off + i], bC[off + i], bEA[off + i], bEB[off + i], (bM[off + i] / 3) | 0);
-        if (stop) return;
+      const nd2 = sfMv[sfBase + m];
+      if (nd2 > rem - 1) continue;
+      if (nd2 > nd) nd = nd2;
+      if (depth + 1 + nd >= bl) continue;
+      const ntw = twM[tw * 18 + m], nfl = flM[fl * 18 + m], nsl = slM[sl * 18 + m];
+      const nd3 = tfP[ntw * 2048 + nfl];
+      if (nd3 > rem - 1) continue;
+      if (nd3 > nd) nd = nd3;
+      if (nd <= 6 && (rem <= 7 || depth + 7 >= bl)) {
+        const bd = ball1Lookup(ntw * 1013760 + nfl * 495 + nsl);
+        if (bd > nd) nd = bd;
+        if (nd > rem - 1) continue;
       }
+      if (depth + 1 + nd >= bl) continue;
+      const nc = cM[c * 18 + m];
+      let neA = -1, neB = -1;
+      if (depth >= 8) { neA = eaM[eA * 18 + m]; neB = ebM[eB * 18 + m]; }
+      const proxy = cd2P[nc] * 2 + nd;
+      let j = cnt++;
+      while (j > 0 && bD[off + j - 1] > proxy) {
+        bM[off + j] = bM[off + j - 1]; bD[off + j] = bD[off + j - 1];
+        bTw[off + j] = bTw[off + j - 1]; bFl[off + j] = bFl[off + j - 1]; bFr[off + j] = bFr[off + j - 1];
+        bC[off + j] = bC[off + j - 1]; bEA[off + j] = bEA[off + j - 1]; bEB[off + j] = bEB[off + j - 1];
+        j--;
+      }
+      bM[off + j] = m; bD[off + j] = proxy; bTw[off + j] = ntw; bFl[off + j] = nfl;
+      bFr[off + j] = frM[fr * 18 + m]; bC[off + j] = nc; bEA[off + j] = neA; bEB[off + j] = neB;
+    }
+    for (let i = 0; i < cnt; i++) {
+      path[depth] = bM[off + i];
+      phase1(depth + 1, rem - 1, bTw[off + i], bFl[off + i], bFr[off + i], bC[off + i], bEA[off + i], bEB[off + i], (bM[off + i] / 3) | 0);
+      if (stop) return;
     }
   }
 
   let lb1 = stP[tw0 * 495 + sl0];
   const l2 = sfP[fl0 * 495 + sl0]; if (l2 > lb1) lb1 = l2;
   const l3 = tfP[tw0 * 2048 + fl0]; if (l3 > lb1) lb1 = l3;
-  for (let d1 = lb1; d1 < state.bestLen && !stop; d1++) phase1(0, d1, tw0, fl0, fr0, cp0, eA0, eB0, 6);
-  return nodes;
+  const lbd = ball1Lookup(tw0 * 1013760 + fl0 * 495 + sl0); if (lbd > lb1) lb1 = lbd;
+  const dStart = Math.max(lb1, d1From), dEnd = Math.min(d1To, lb1 + 9);
+  for (let d1 = dStart; d1 <= dEnd && !stop; d1++) {
+    if (d1 > state.bestLen - 6 && !firstOnly) break;
+    curD1 = d1;
+    phase1(0, d1, tw0, fl0, fr0, cp0, eA0, eB0, 6);
+    processLeaves();
+  }
+  return { nodes, minLeafTot };
 }
 
 function variantLb1(cube) {
   const tw = twistGet(cube.co), fl = flipGet(cube.eo), sl = (frtobrGet(cube.ep) / 24) | 0;
   let d = sliceTwistP[tw * 495 + sl];
   const d2 = sliceFlipP[fl * 495 + sl]; if (d2 > d) d = d2;
-  const d3 = twistFlipP[tw * 2048 + fl]; if (d3 > d) d = d3;
+  const bd = ball1Lookup(tw * 1013760 + fl * 495 + sl); if (bd > d) d = bd;
+  const cp = permRank(cube.cp, 8);
+  const d4 = cornerDistP[cp]; if (d4 > d) d = d4;
   return d;
 }
 
+function variantD1lb(cube) {
+  const tw = twistGet(cube.co), fl = flipGet(cube.eo), sl = (frtobrGet(cube.ep) / 24) | 0;
+  let d = sliceTwistP[tw * 495 + sl];
+  const d2 = sliceFlipP[fl * 495 + sl]; if (d2 > d) d = d2;
+  const d3 = twistFlipP[tw * 2048 + fl]; if (d3 > d) d = d3;
+  const bd = ball1Lookup(tw * 1013760 + fl * 495 + sl); if (bd > d) d = bd;
+  return d;
+}
 function buildVariants(cube) {
   const facelets = toFacelets(cube);
   const invFacelets = toFacelets(invertCube(cube));
@@ -441,14 +617,14 @@ function buildVariants(cube) {
         if (inv) out = out.reverse().map((m) => ((m / 3) | 0) * 3 + (2 - (m % 3)));
         return simplify(out);
       };
-      variants.push({ cube: vc, mapBack, lb1: variantLb1(vc), axis, inv });
+      variants.push({ cube: vc, mapBack, lb1: variantLb1(vc), d1lb: variantD1lb(vc), axis, inv });
     }
   }
   variants.sort((a, b) => a.lb1 - b.lb1 || a.axis - b.axis || a.inv - b.inv);
   return variants;
 }
 
-const TOTAL_BUDGET = 60000000; // nodes across all cubes (calibrated in stage 3)
+const TOTAL_BUDGET = 19000000; // nodes across all cubes (calibrated in stage 3)
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -464,29 +640,58 @@ const jobs = ids.map((id) => {
 let spent = 0;
 for (const job of jobs) {
   const v = job.variants[0];
-  spent += runVariant(v.cube, 3000000, job.state, v.mapBack, true);
+  spent += runVariant(v.cube, 600000, job.state, v.mapBack, false, v.d1lb, v.d1lb + 4).nodes;
+  if (job.state.bestLen === 99) spent += runVariant(v.cube, 10000000, job.state, v.mapBack, true, v.d1lb, v.d1lb + 9).nodes;
 }
-// Optimisation passes: pass 1 equal shares, pass 2 by remaining gap.
-function optimisePass(budget, weightFn) {
-  const weights = jobs.map(weightFn);
-  const wSum = weights.reduce((a, b) => a + b, 0);
-  if (wSum <= 0) return budget;
-  let left = budget;
-  jobs.forEach((job, ji) => {
-    if (weights[ji] <= 0) return;
-    let share = Math.floor(budget * weights[ji] / wSum);
-    const vs = job.variants;
-    for (let vi = 0; vi < vs.length && share > 0; vi++) {
-      const vShare = Math.ceil(share / (vs.length - vi));
-      const used = runVariant(vs[vi].cube, vShare, job.state, vs[vi].mapBack, false);
-      share -= used; left -= used;
-    }
-  });
-  return left;
+// Optimisation in rounds by phase-1 depth offset: shallow levels of every
+// variant run before deep levels of any, so the budget is not stranded in
+// one variant's deep enumeration. Unused slot budget returns to the pool.
+for (const job of jobs) job.vStats = job.variants.map(() => ({ improved: 0, nodes: 0, minLeafTot: 99 }));
+const gainW = (job) => {
+  const m = job.state.bestLen, gap = m - job.lbTotal;
+  return gap <= 0 ? 0 : gap * (10000 / (m * m));
+};
+const variantW = (job, vi) => {
+  const vs = job.variants;
+  let w = Math.max(1, vs[vs.length - 1].lb1 + 3 - vs[vi].lb1);
+  w *= job.vStats[vi].improved > 0 ? 2.5 : (job.vStats[vi].nodes > 0 ? 0.4 : 1);
+  return w;
+};
+let pool = TOTAL_BUDGET - spent;
+const wOff = [10, 9, 8, 6, 4, 3, 2, 1, 1];
+for (let offset = 0; offset < wOff.length && pool > 0; offset++) {
+  const slots = [];
+  for (const job of jobs) {
+    if (job.state.bestLen <= job.lbTotal) continue;
+    job.variants.forEach((v, vi) => {
+      const d1 = v.d1lb + offset;
+      if (d1 > job.state.bestLen - 6) return;
+      if (offset >= 5) {
+        const st = job.vStats[vi];
+        if (!(st.minLeafTot <= job.state.bestLen - 1 || st.improved > 0)) return;
+      }
+      slots.push({ job, v, vi, d1, w: gainW(job) * variantW(job, vi) });
+    });
+  }
+  if (slots.length === 0) continue;
+  slots.sort((a, b) => b.w - a.w);
+  const wRest = wOff.slice(offset).reduce((a, b) => a + b, 0);
+  let roundLeft = Math.floor(pool * wOff[offset] / wRest);
+  for (const s of slots) {
+    if (roundLeft <= 0) break;
+    const last = s.job.vStats[s.vi].lastNodes || 0;
+    const est = Math.max(120000, last * 9);
+    const chunk = Math.min(roundLeft, Math.max(est, Math.floor(roundLeft / 3)));
+    const before = s.job.state.bestLen;
+    const res = runVariant(s.v.cube, chunk, s.job.state, s.v.mapBack, false, s.d1, s.d1);
+    const used = res.nodes;
+    s.job.vStats[s.vi].improved += Math.max(0, before - s.job.state.bestLen);
+    s.job.vStats[s.vi].nodes += used;
+    s.job.vStats[s.vi].lastNodes = used;
+    if (res.minLeafTot < s.job.vStats[s.vi].minLeafTot) s.job.vStats[s.vi].minLeafTot = res.minLeafTot;
+    roundLeft -= used; pool -= used;
+  }
 }
-let remaining = TOTAL_BUDGET - spent;
-remaining = optimisePass(Math.floor(remaining * 0.55), (job) => (job.state.bestLen > job.lbTotal ? 1 : 0));
-optimisePass(remaining, (job) => Math.max(0, job.state.bestLen - job.lbTotal));
 for (const job of jobs) {
   mkdirSync(join(O, job.id), { recursive: true });
   writeFileSync(join(O, job.id, 'solution.txt'), job.state.bestMoves.map(moveName).join(' ') + '\n');
