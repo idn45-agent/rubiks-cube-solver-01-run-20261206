@@ -205,65 +205,167 @@ function permMoveTable(phase2Only, edge) {
   return tab;
 }
 let twistM, flipM, frtobrM, cornerM, udM, eAM, eBM, sliceM, stMove, sfMove;
-let sliceTwistP, sliceFlipP, cornerSliceP, edgeSliceP, twistFlipP, cornerDistP, cornerDist2P;
-let ball1Keys, ball1Dist, ball1Mask; // phase 1: key = tw*1013760 + fl*495 + sl
-let ball2Keys, ball2Dist, ball2Mask; // phase 2: key = c*967680 + e*24 + sp
-function ball1Lookup(key) {
-  let h = (Math.imul(key, 2654435761) >>> 0) & ball1Mask;
-  while (true) {
-    const k = ball1Keys[h];
-    if (k === -1) return -1;
-    if (k === key) return ball1Dist[h];
-    h = (h + 1) & ball1Mask;
+let sliceTwistP, sliceFlipP, cornerSliceP, edgeSliceP, twistFlipP, cornerDistP, cornerDist2P, csDistP, minCd2P, minCsP, minEdAP, minEdBP;
+let b1off, b1fl, b1d; // phase 1 ball radius 7, blocks by tw*495+sl, entries sorted by fl
+const b1CacheK = new Uint32Array(1 << 19), b1CacheD = new Int8Array(1 << 19);
+let b2off, b2e, b2d; // phase 2 ball radius 8, blocks by c*24+sp, entries sorted by e
+function ball1Lookup(tw, fl, sl) {
+  const key = tw * 1013760 + fl * 495 + sl;
+  const h = (Math.imul(key, 2654435761) >>> 0) & 524287;
+  if (b1CacheK[h] === key + 1) return b1CacheD[h];
+  const b = tw * 495 + sl;
+  let lo = b1off[b], hi = b1off[b + 1] - 1;
+  let res = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const ff = b1fl[mid];
+    if (ff === fl) { res = b1d[mid]; break; }
+    if (ff < fl) lo = mid + 1; else hi = mid - 1;
   }
+  b1CacheK[h] = key + 1; b1CacheD[h] = res;
+  return res;
 }
-function ball2Lookup(key) {
-  let h = ((Math.imul(key % 4294967296, 2654435761) ^ Math.imul((key / 4294967296) | 0, 2246822519)) >>> 0) & ball2Mask;
-  while (true) {
-    const k = ball2Keys[h];
-    if (k === -1) return -1;
-    if (k === key) return ball2Dist[h];
-    h = (h + 1) & ball2Mask;
+function ball2Lookup(c, e, sp) {
+  const b = c * 24 + sp;
+  let i = b2off[b];
+  const end = b2off[b + 1];
+  while (i < end) {
+    const ee = b2e[i];
+    if (ee === e) return b2d[i];
+    if (ee > e) break;
+    i++;
   }
+  return -1;
 }
 function buildBalls() {
-  const S1 = 1 << 22;
-  ball1Keys = new Int32Array(S1).fill(-1); ball1Dist = new Uint8Array(S1); ball1Mask = S1 - 1;
-  const ins1 = (key, d) => {
-    let h = (Math.imul(key, 2654435761) >>> 0) & ball1Mask;
-    while (ball1Keys[h] !== -1) { if (ball1Keys[h] === key) return false; h = (h + 1) & ball1Mask; }
-    ball1Keys[h] = key; ball1Dist[h] = d; return true;
+  const S1 = 1 << 25;
+  const seen1 = new Uint32Array(S1);
+  const ins1 = (key) => {
+    let h = (Math.imul(key, 2654435761) >>> 0) & (S1 - 1);
+    while (seen1[h] !== 0) { if (seen1[h] === key + 1) return false; h = (h + 1) & (S1 - 1); }
+    seen1[h] = key + 1; return true;
   };
-  let frontier = [0]; ins1(0, 0);
+  const CAP1 = 14000000;
+  const b1tw = new Uint16Array(CAP1), b1flA = new Uint16Array(CAP1), b1sl = new Uint16Array(CAP1), b1dd = new Uint8Array(CAP1);
+  let b1n = 1;
+  ins1(0);
+  let fTw = new Uint16Array(13000000), fFl = new Uint16Array(13000000), fSl = new Uint16Array(13000000);
+  let nTw = new Uint16Array(13000000), nFl = new Uint16Array(13000000), nSl = new Uint16Array(13000000);
+  let fLen1 = 1;
+  const seenKeys = new Uint32Array(1200000);
+  seenKeys[0] = 0;
   for (let d = 1; d <= 6; d++) {
-    const next = [];
-    for (const key of frontier) {
-      const tw = (key / 1013760) | 0, fl = ((key % 1013760) / 495) | 0, sl = key % 495;
+    let nLen = 0;
+    for (let i = 0; i < fLen1; i++) {
+      const tw = fTw[i], fl = fFl[i], sl = fSl[i];
+      const tw18 = tw * 18, fl18 = fl * 18, sl18 = sl * 18;
       for (let m = 0; m < 18; m++) {
-        const nk = twistM[tw * 18 + m] * 1013760 + flipM[fl * 18 + m] * 495 + sliceM[sl * 18 + m];
-        if (ins1(nk, d)) next.push(nk);
+        const ntw = twistM[tw18 + m], nfl = flipM[fl18 + m], nsl = sliceM[sl18 + m];
+        const nk = ntw * 1013760 + nfl * 495 + nsl;
+        if (ins1(nk)) { nTw[nLen] = ntw; nFl[nLen] = nfl; nSl[nLen] = nsl; nLen++; seenKeys[b1n] = nk; b1tw[b1n] = ntw; b1flA[b1n] = nfl; b1sl[b1n] = nsl; b1dd[b1n] = d; b1n++; }
       }
     }
-    frontier = next;
+    const t1 = fTw; fTw = nTw; nTw = t1;
+    const t2 = fFl; fFl = nFl; nFl = t2;
+    const t3 = fSl; fSl = nSl; nSl = t3;
+    fLen1 = nLen;
   }
-  const S2 = 1 << 23;
-  ball2Keys = new Float64Array(S2).fill(-1); ball2Dist = new Uint8Array(S2); ball2Mask = S2 - 1;
-  const ins2 = (key, d) => {
-    let h = ((Math.imul(key % 4294967296, 2654435761) ^ Math.imul((key / 4294967296) | 0, 2246822519)) >>> 0) & ball2Mask;
-    while (ball2Keys[h] !== -1) { if (ball2Keys[h] === key) return false; h = (h + 1) & ball2Mask; }
-    ball2Keys[h] = key; ball2Dist[h] = d; return true;
+  {
+    const seenSorted = seenKeys.subarray(0, b1n).slice().sort();
+    const cand = new Uint32Array(fLen1 * 18);
+    let cn = 0;
+    for (let i = 0; i < fLen1; i++) {
+      const tw = fTw[i], fl = fFl[i], sl = fSl[i];
+      const tw18 = tw * 18, fl18 = fl * 18, sl18 = sl * 18;
+      for (let m = 0; m < 18; m++) {
+        cand[cn++] = twistM[tw18 + m] * 1013760 + flipM[fl18 + m] * 495 + sliceM[sl18 + m];
+      }
+    }
+    const tmp = new Uint32Array(cn);
+    const cnt = new Int32Array(65536);
+    for (let i = 0; i < cn; i++) cnt[cand[i] & 65535]++;
+    let sum = 0;
+    for (let i = 0; i < 65536; i++) { const t = cnt[i]; cnt[i] = sum; sum += t; }
+    for (let i = 0; i < cn; i++) tmp[cnt[cand[i] & 65535]++] = cand[i];
+    cnt.fill(0);
+    for (let i = 0; i < cn; i++) cnt[(tmp[i] >>> 16) & 65535]++;
+    sum = 0;
+    for (let i = 0; i < 65536; i++) { const t = cnt[i]; cnt[i] = sum; sum += t; }
+    for (let i = 0; i < cn; i++) cand[cnt[(tmp[i] >>> 16) & 65535]++] = tmp[i];
+    let si = 0;
+    const sn = seenSorted.length;
+    for (let i = 0; i < cn; i++) {
+      const k = cand[i];
+      if (i > 0 && k === cand[i - 1]) continue;
+      while (si < sn && seenSorted[si] < k) si++;
+      if (si < sn && seenSorted[si] === k) continue;
+      const ntw = (k / 1013760) | 0, nfl = ((k % 1013760) / 495) | 0, nsl = k % 495;
+      b1tw[b1n] = ntw; b1flA[b1n] = nfl; b1sl[b1n] = nsl; b1dd[b1n] = 7; b1n++;
+    }
+  }
+  const NB1 = 2187 * 495;
+  b1off = new Int32Array(NB1 + 1);
+  for (let i = 0; i < b1n; i++) b1off[b1tw[i] * 495 + b1sl[i] + 1]++;
+  for (let b = 0; b < NB1; b++) b1off[b + 1] += b1off[b];
+  b1fl = new Uint16Array(b1n); b1d = new Uint8Array(b1n);
+  const fill1 = Int32Array.from(b1off);
+  for (let i = 0; i < b1n; i++) {
+    const at = fill1[b1tw[i] * 495 + b1sl[i]]++;
+    b1fl[at] = b1flA[i]; b1d[at] = b1dd[i];
+  }
+  for (let b = 0; b < NB1; b++) {
+    for (let i = b1off[b] + 1; i < b1off[b + 1]; i++) {
+      const fv = b1fl[i], dv = b1d[i];
+      let j = i - 1;
+      while (j >= b1off[b] && b1fl[j] > fv) { b1fl[j + 1] = b1fl[j]; b1d[j + 1] = b1d[j]; j--; }
+      b1fl[j + 1] = fv; b1d[j + 1] = dv;
+    }
+  }
+  const S2 = 1 << 21;
+  const seen = new Float64Array(S2).fill(-1);
+  const ins2 = (key) => {
+    let h = ((Math.imul(key % 4294967296, 2654435761) ^ Math.imul((key / 4294967296) | 0, 2246822519)) >>> 0) & (S2 - 1);
+    while (seen[h] !== -1) { if (seen[h] === key) return false; h = (h + 1) & (S2 - 1); }
+    seen[h] = key; return true;
   };
-  let fc = [0], fe = [0], fs = [0]; ins2(0, 0);
-  for (let d = 1; d <= 6; d++) {
-    const nc = [], ne = [], ns = [];
-    for (let i = 0; i < fc.length; i++) {
+  const CAP2 = 5200000;
+  const bc = new Int32Array(CAP2), be = new Uint16Array(CAP2), bs = new Uint8Array(CAP2), bd = new Uint8Array(CAP2);
+  let bn = 1;
+  ins2(0);
+  let fc = new Int32Array(4200000), fe = new Int32Array(4200000), fs = new Uint8Array(4200000);
+  let nc = new Int32Array(4200000), ne = new Int32Array(4200000), ns = new Uint8Array(4200000);
+  let fLen = 1;
+  for (let d = 1; d <= 7; d++) {
+    let nLen = 0;
+    for (let i = 0; i < fLen; i++) {
       const c = fc[i], e = fe[i], sp = fs[i];
       for (const m of MOVES2) {
         const c2 = cornerM[c * 18 + m], e2 = udM[e * 18 + m], s2 = frtobrM[sp * 18 + m];
-        if (ins2(c2 * 967680 + e2 * 24 + s2, d)) { nc.push(c2); ne.push(e2); ns.push(s2); }
+        if (ins2(c2 * 967680 + e2 * 24 + s2)) { nc[nLen] = c2; ne[nLen] = e2; ns[nLen] = s2; nLen++; bc[bn] = c2; be[bn] = e2; bs[bn] = s2; bd[bn] = d; bn++; }
       }
     }
-    fc = nc; fe = ne; fs = ns;
+    const tc = fc; fc = nc; nc = tc;
+    const te = fe; fe = ne; ne = te;
+    const ts = fs; fs = ns; ns = ts;
+    fLen = nLen;
+  }
+  const NB = 40320 * 24;
+  b2off = new Int32Array(NB + 1);
+  for (let i = 0; i < bn; i++) b2off[bc[i] * 24 + bs[i] + 1]++;
+  for (let b = 0; b < NB; b++) b2off[b + 1] += b2off[b];
+  b2e = new Uint16Array(bn); b2d = new Uint8Array(bn);
+  const fillAt = Int32Array.from(b2off);
+  for (let i = 0; i < bn; i++) {
+    const at = fillAt[bc[i] * 24 + bs[i]]++;
+    b2e[at] = be[i]; b2d[at] = bd[i];
+  }
+  for (let b = 0; b < NB; b++) {
+    for (let i = b2off[b] + 1; i < b2off[b + 1]; i++) {
+      const ev = b2e[i], dv = b2d[i];
+      let j = i - 1;
+      while (j >= b2off[b] && b2e[j] > ev) { b2e[j + 1] = b2e[j]; b2d[j + 1] = b2d[j]; j--; }
+      b2e[j + 1] = ev; b2d[j + 1] = dv;
+    }
   }
 }
 const MOVES2 = [0,1,2,4,7,9,10,11,13,16];
@@ -295,6 +397,8 @@ function bfs(size, moves, nextFn, start = 0) {
 function productBfs(sizeA, tabA, sizeB, tabB, moves, start = 0) {
   const size = sizeA * sizeB;
   const dist = new Uint8Array(size).fill(255);
+  const tabAS = new Int32Array(sizeA * 18);
+  for (let i = 0; i < sizeA * 18; i++) tabAS[i] = tabA[i] * sizeB;
   let frontier = new Int32Array(size);
   let next = new Int32Array(size);
   dist[start] = 0; frontier[0] = start;
@@ -307,13 +411,47 @@ function productBfs(sizeA, tabA, sizeB, tabB, moves, start = 0) {
       const a18 = a * 18, b18 = b * 18;
       for (let j = 0; j < moves.length; j++) {
         const m = moves[j];
-        const ns = tabA[a18 + m] * sizeB + tabB[b18 + m];
+        const ns = tabAS[a18 + m] + tabB[b18 + m];
         if (dist[ns] === 255) { dist[ns] = d; next[nLen++] = ns; }
       }
     }
     const tmp = frontier; frontier = next; next = tmp; fLen = nLen;
   }
   return dist;
+}
+function buildCornerSlicePdb() {
+  const size = 40320 * 495;
+  const dist = new Uint8Array(size).fill(255);
+  let frontier = new Int32Array(size), next = new Int32Array(size);
+  dist[0] = 0; frontier[0] = 0;
+  let fLen = 1;
+  for (let d = 1; d <= 6 && fLen > 0; d++) {
+    let nLen = 0;
+    for (let i = 0; i < fLen; i++) {
+      const st = frontier[i];
+      const c = (st / 495) | 0, sl = st - c * 495;
+      const cb = c * 18, sb = sl * 18;
+      for (let m = 0; m < 18; m++) {
+        const ns = cornerM[cb + m] * 495 + sliceM[sb + m];
+        if (dist[ns] === 255) { dist[ns] = d; next[nLen++] = ns; }
+      }
+    }
+    const tmp = frontier; frontier = next; next = tmp; fLen = nLen;
+  }
+  for (let d = 7; d <= 8; d++) {
+    for (let st = 0; st < size; st++) {
+      if (dist[st] !== 255) continue;
+      const c = (st / 495) | 0, sl = st - c * 495;
+      const cb = c * 18, sb = sl * 18;
+      for (let m = 0; m < 18; m++) {
+        if (dist[cornerM[cb + m] * 495 + sliceM[sb + m]] === d - 1) { dist[st] = d; break; }
+      }
+    }
+  }
+  for (let st = 0; st < size; st++) if (dist[st] === 255) dist[st] = 9;
+  const packed = new Uint8Array(size >> 1);
+  for (let st = 0; st < size; st += 2) packed[st >> 1] = dist[st] | (dist[st + 1] << 4);
+  return packed;
 }
 function initTables() {
   buildEdgeDecodes();
@@ -334,20 +472,59 @@ function initTables() {
   sliceTwistP = productBfs(2187, twistM, 495, sliceM, all);
   sliceFlipP = productBfs(2048, flipM, 495, sliceM, all);
   twistFlipP = productBfs(2187, twistM, 2048, flipM, all);
-  stMove = new Uint8Array(2187 * 495 * 18);
-  for (let tw = 0; tw < 2187; tw++) for (let sl = 0; sl < 495; sl++) {
-    const base = (tw * 495 + sl) * 18;
-    for (let m = 0; m < 18; m++) stMove[base + m] = sliceTwistP[twistM[tw * 18 + m] * 495 + sliceM[sl * 18 + m]];
-  }
-  sfMove = new Uint8Array(2048 * 495 * 18);
-  for (let fl = 0; fl < 2048; fl++) for (let sl = 0; sl < 495; sl++) {
-    const base = (fl * 495 + sl) * 18;
-    for (let m = 0; m < 18; m++) sfMove[base + m] = sliceFlipP[flipM[fl * 18 + m] * 495 + sliceM[sl * 18 + m]];
-  }
   cornerSliceP = productBfs(40320, cornerM, 24, frtobrM, MOVES2);
   edgeSliceP = productBfs(40320, udM, 24, frtobrM, MOVES2);
   cornerDistP = bfs(40320, all, (s, m) => cornerM[s * 18 + m]);
   cornerDist2P = bfs(40320, MOVES2, (s, m) => cornerM[s * 18 + m]);
+  minCd2P = cornerDist2P;
+  minCsP = new Uint8Array(9 * 40320);
+  for (let c = 0; c < 40320; c++) {
+    let best = 255;
+    for (let sp = 0; sp < 24; sp++) { const v = cornerSliceP[c * 24 + sp]; if (v < best) best = v; }
+    minCsP[c] = best;
+  }
+  for (let r = 1; r <= 8; r++) {
+    const prev = (r - 1) * 40320, cur = r * 40320;
+    for (let c = 0; c < 40320; c++) {
+      let best = minCsP[prev + c];
+      const cb = c * 18;
+      for (let m = 0; m < 18; m++) { const v = minCsP[prev + cornerM[cb + m]]; if (v < best) best = v; }
+      minCsP[cur + c] = best;
+    }
+  }
+  const buildMinEd = (eM) => {
+    const G = new Uint8Array(11880).fill(255);
+    for (let x = 0; x < 11880; x++) {
+      const pp = ePos[x];
+      const pos = [(pp) & 15, (pp >> 4) & 15, (pp >> 8) & 15, (pp >> 12) & 15];
+      if (pos[3] >= 8) continue;
+      const comp = [];
+      for (let i = 0; i < 8; i++) if (!pos.includes(i)) comp.push(i);
+      const cIdx = combIdx(comp);
+      let best = 255;
+      for (let p = 0; p < 24; p++) {
+        const other = cIdx * 24 + p;
+        const e = eM === eAM ? mergeUD(x, other) : mergeUD(other, x);
+        for (let sp = 0; sp < 24; sp++) { const v = edgeSliceP[e * 24 + sp]; if (v < best) best = v; }
+      }
+      G[x] = best;
+    }
+    const out = new Uint8Array(9 * 11880);
+    for (let i = 0; i < 11880; i++) out[i] = G[i];
+    for (let r = 1; r <= 8; r++) {
+      const prev = (r - 1) * 11880, cur = r * 11880;
+      for (let x = 0; x < 11880; x++) {
+        let best = out[prev + x];
+        const xb = x * 18;
+        for (let m = 0; m < 18; m++) { const v = out[prev + eM[xb + m]]; if (v < best) best = v; }
+        out[cur + x] = best;
+      }
+    }
+    return out;
+  };
+  minEdAP = buildMinEd(eAM);
+  minEdBP = buildMinEd(eBM);
+  csDistP = buildCornerSlicePdb();
   buildBalls();
 }
 function simplify(moves) {
@@ -380,7 +557,7 @@ function simplify(moves) {
 const bM = new Int32Array(40 * 18), bD = new Int32Array(40 * 18);
 const bTw = new Int32Array(40 * 18), bFl = new Int32Array(40 * 18), bFr = new Int32Array(40 * 18);
 const bC = new Int32Array(40 * 18), bEA = new Int32Array(40 * 18), bEB = new Int32Array(40 * 18);
-const bE = new Int32Array(40 * 18), bSp = new Int32Array(40 * 18);
+const bE = new Int32Array(40 * 18), bSp = new Int32Array(40 * 18), bOrd = new Int32Array(40 * 18);
 const LEAF_CAP = 8192;
 const leafC = new Int32Array(LEAF_CAP), leafE = new Int32Array(LEAF_CAP);
 const leafSp = new Int32Array(LEAF_CAP), leafD2 = new Int32Array(LEAF_CAP);
@@ -388,19 +565,19 @@ const leafPath = new Int8Array(LEAF_CAP * 24);
 const leafOrd = new Int32Array(LEAF_CAP);
 function runVariant(cube, budget, state, mapBack, firstOnly, d1From, d1To) {
   const twM = twistM, flM = flipM, frM = frtobrM, cM = cornerM, uM = udM, eaM = eAM, ebM = eBM, slM = sliceM;
-  const stP = sliceTwistP, sfP = sliceFlipP, tfP = twistFlipP, csP = cornerSliceP, esP = edgeSliceP, cd2P = cornerDist2P, stMv = stMove, sfMv = sfMove;
+  const stP = sliceTwistP, sfP = sliceFlipP, tfP = twistFlipP, csP = cornerSliceP, esP = edgeSliceP, cd2P = cornerDist2P;
   const tw0 = twistGet(cube.co), fl0 = flipGet(cube.eo), fr0 = frtobrGet(cube.ep);
   const sl0 = (fr0 / 24) | 0;
   const cp0 = permRank(cube.cp, 8);
   const eA0 = sliceEdgesGet(cube.ep, 0), eB0 = sliceEdgesGet(cube.ep, 4);
   const path = new Int8Array(64);
-  let nodes = 0, stop = false, leafCnt = 0, curD1 = 0, leafLimit = Infinity, leafStop = false, minLeafTot = 99;
+  let nodes = 0, stop = false, leafCnt = 0, curD1 = 0, leafLimit = Infinity, leafStop = false, minLeafTot = 99, leavesAll = 0, lastLow20 = 0, lastLeaves = 0;
   function h2(c, e, sp) {
     const a = csP[c * 24 + sp], b = esP[e * 24 + sp];
     const d = a > b ? a : b;
-    if (d > 8) return d;
-    const bd = ball2Lookup(c * 967680 + e * 24 + sp);
-    return bd > d ? bd : d;
+    if (d > 9) return d;
+    const bd = ball2Lookup(c, e, sp);
+    return bd >= 0 ? bd : 8;
   }
   function phase2(depth, rem, c, e, sp, lastFace) {
     if (++nodes > budget) { stop = true; return false; }
@@ -420,9 +597,9 @@ function runVariant(cube, budget, state, mapBack, firstOnly, d1From, d1To) {
       const nb = esP[ne * 24 + nsp];
       if (nb > rem - 1) continue;
       if (nb > nd) nd = nb;
-      if (nd <= 8) {
-        const bd = ball2Lookup(nc * 967680 + ne * 24 + nsp);
-        if (bd > nd) nd = bd;
+      if (nd <= 9) {
+        const bd = ball2Lookup(nc, ne, nsp);
+        nd = bd >= 0 ? bd : 8;
         if (nd > rem - 1) continue;
       }
       let j = cnt++;
@@ -452,7 +629,7 @@ function runVariant(cube, budget, state, mapBack, firstOnly, d1From, d1To) {
       const d2min = leafD2[li];
       if (curD1 + d2min >= state.bestLen) break;
       for (let k = 0; k < curD1; k++) path[k] = leafPath[li * 24 + k];
-      leafLimit = nodes + 250000; leafStop = false;
+      leafLimit = nodes + (curD1 + d2min <= state.bestLen - 3 ? 1200000 : 250000); leafStop = false;
       for (let d2 = d2min; curD1 + d2 < state.bestLen && !stop && !leafStop; d2++) {
         if (phase2(curD1, d2, leafC[li], leafE[li], leafSp[li], 6)) {
           const sol = mapBack(simplify(Array.from(path.subarray(0, curD1 + d2))));
@@ -475,7 +652,9 @@ function runVariant(cube, budget, state, mapBack, firstOnly, d1From, d1To) {
     const sp = fr % 24;
     const e = mergeUD(eA, eB);
     const d2min = h2(c, e, sp);
+    leavesAll++;
     if (curD1 + d2min < minLeafTot) minLeafTot = curD1 + d2min;
+    if (curD1 + d2min <= 20) lastLow20++;
     if (curD1 + d2min >= state.bestLen) return;
     const li = leafCnt++;
     leafC[li] = c; leafE[li] = e; leafSp[li] = sp; leafD2[li] = d2min;
@@ -484,10 +663,6 @@ function runVariant(cube, budget, state, mapBack, firstOnly, d1From, d1To) {
   }
   function phase1(depth, rem, tw, fl, fr, c, eA, eB, lastFace) {
     if (++nodes > budget) { stop = true; return; }
-    if (depth === 8 && eA < 0) {
-      eA = eA0; eB = eB0;
-      for (let k = 0; k < 8; k++) { const m = path[k]; eA = eaM[eA * 18 + m]; eB = ebM[eB * 18 + m]; }
-    }
     if (rem === 0) {
       if (tw === 0 && fl === 0 && fr < 24 && (depth === 0 || !IS2[path[depth - 1]])) addLeaf(c, fr, eA, eB);
       return;
@@ -496,66 +671,85 @@ function runVariant(cube, budget, state, mapBack, firstOnly, d1From, d1To) {
     const d = (tw === 0 && fl === 0 && sl === 0) ? 0 : 1;
     const nx = NEXT1[lastFace];
     const bl = state.bestLen;
-    const stBase = (tw * 495 + sl) * 18, sfBase = (fl * 495 + sl) * 18;
     const off = depth * 18;
     let cnt = 0;
     for (let i = 0; i < nx.length; i++) {
       const m = nx[i];
       if (d === 0 && IS2[m]) continue;
-      let nd = stMv[stBase + m];
+      const ntw = twM[tw * 18 + m], nfl = flM[fl * 18 + m], nsl = slM[sl * 18 + m];
+      let nd = stP[ntw * 495 + nsl];
       if (nd > rem - 1) continue;
-      const nd2 = sfMv[sfBase + m];
+      const nd2 = sfP[nfl * 495 + nsl];
       if (nd2 > rem - 1) continue;
       if (nd2 > nd) nd = nd2;
       if (depth + 1 + nd >= bl) continue;
-      const ntw = twM[tw * 18 + m], nfl = flM[fl * 18 + m], nsl = slM[sl * 18 + m];
       const nd3 = tfP[ntw * 2048 + nfl];
       if (nd3 > rem - 1) continue;
       if (nd3 > nd) nd = nd3;
-      if (nd <= 6 && (rem <= 7 || depth + 7 >= bl)) {
-        const bd = ball1Lookup(ntw * 1013760 + nfl * 495 + nsl);
-        if (bd > nd) nd = bd;
+      if (nd <= 7 && nd >= rem - 2 && rem <= 8) {
+        const bd = ball1Lookup(ntw, nfl, nsl);
+        nd = bd >= 0 ? bd : 8;
         if (nd > rem - 1) continue;
       }
       if (depth + 1 + nd >= bl) continue;
       const nc = cM[c * 18 + m];
-      let neA = -1, neB = -1;
-      if (depth >= 8) { neA = eaM[eA * 18 + m]; neB = ebM[eB * 18 + m]; }
-      const proxy = cd2P[nc] * 2 + nd;
-      let j = cnt++;
-      while (j > 0 && bD[off + j - 1] > proxy) {
-        bM[off + j] = bM[off + j - 1]; bD[off + j] = bD[off + j - 1];
-        bTw[off + j] = bTw[off + j - 1]; bFl[off + j] = bFl[off + j - 1]; bFr[off + j] = bFr[off + j - 1];
-        bC[off + j] = bC[off + j - 1]; bEA[off + j] = bEA[off + j - 1]; bEB[off + j] = bEB[off + j - 1];
-        j--;
+      const csIdx = nc * 495 + nsl;
+      const csb = (csDistP[csIdx >> 1] >> ((csIdx & 1) * 4)) & 15;
+      const tb = csb > nd ? csb : nd;
+      if (depth + 1 + tb >= bl) continue;
+      const remC = rem - 1;
+      let estTot = depth + 1 + tb;
+      const neA = eaM[eA * 18 + m], neB = ebM[eB * 18 + m];
+      if (remC <= 8) {
+        let lb2 = minCsP[remC * 40320 + nc];
+        let et = depth + 1 + remC + lb2;
+        if (et >= bl) continue;
+        const ea = minEdAP[remC * 11880 + neA];
+        if (ea < 255 && ea > lb2) { lb2 = ea; et = depth + 1 + remC + lb2; if (et >= bl) continue; }
+        const eb = minEdBP[remC * 11880 + neB];
+        if (eb < 255 && eb > lb2) { lb2 = eb; et = depth + 1 + remC + lb2; if (et >= bl) continue; }
+        if (et > estTot) estTot = et;
       }
+      const proxy = estTot * 4 + tb;
+      const j = cnt++;
       bM[off + j] = m; bD[off + j] = proxy; bTw[off + j] = ntw; bFl[off + j] = nfl;
       bFr[off + j] = frM[fr * 18 + m]; bC[off + j] = nc; bEA[off + j] = neA; bEB[off + j] = neB;
+      bOrd[off + j] = j;
+    }
+    for (let i = 1; i < cnt; i++) {
+      const oi = bOrd[off + i], pv = bD[off + oi];
+      let j = i - 1;
+      while (j >= 0 && bD[off + bOrd[off + j]] > pv) { bOrd[off + j + 1] = bOrd[off + j]; j--; }
+      bOrd[off + j + 1] = oi;
     }
     for (let i = 0; i < cnt; i++) {
-      path[depth] = bM[off + i];
-      phase1(depth + 1, rem - 1, bTw[off + i], bFl[off + i], bFr[off + i], bC[off + i], bEA[off + i], bEB[off + i], (bM[off + i] / 3) | 0);
+      const oi = off + bOrd[off + i];
+      path[depth] = bM[oi];
+      phase1(depth + 1, rem - 1, bTw[oi], bFl[oi], bFr[oi], bC[oi], bEA[oi], bEB[oi], (bM[oi] / 3) | 0);
       if (stop) return;
     }
   }
   let lb1 = stP[tw0 * 495 + sl0];
   const l2 = sfP[fl0 * 495 + sl0]; if (l2 > lb1) lb1 = l2;
   const l3 = tfP[tw0 * 2048 + fl0]; if (l3 > lb1) lb1 = l3;
-  const lbd = ball1Lookup(tw0 * 1013760 + fl0 * 495 + sl0); if (lbd > lb1) lb1 = lbd;
+  const lbd = ball1Lookup(tw0, fl0, sl0); lb1 = lbd >= 0 ? Math.max(lb1, lbd) : Math.max(lb1, 8);
   const dStart = Math.max(lb1, d1From), dEnd = Math.min(d1To, lb1 + 9);
   for (let d1 = dStart; d1 <= dEnd && !stop; d1++) {
     if (d1 > state.bestLen - 6 && !firstOnly) break;
     curD1 = d1;
+    lastLow20 = 0;
+    const leavesAtStart = leavesAll;
     phase1(0, d1, tw0, fl0, fr0, cp0, eA0, eB0, 6);
     processLeaves();
+    lastLeaves = leavesAll - leavesAtStart;
   }
-  return { nodes, minLeafTot };
+  return { nodes, minLeafTot, leavesAll, lastLow20, lastLeaves };
 }
 function variantLb1(cube) {
   const tw = twistGet(cube.co), fl = flipGet(cube.eo), sl = (frtobrGet(cube.ep) / 24) | 0;
   let d = sliceTwistP[tw * 495 + sl];
   const d2 = sliceFlipP[fl * 495 + sl]; if (d2 > d) d = d2;
-  const bd = ball1Lookup(tw * 1013760 + fl * 495 + sl); if (bd > d) d = bd;
+  const bd = ball1Lookup(tw, fl, sl); if (bd > d) d = bd;
   const cp = permRank(cube.cp, 8);
   const d4 = cornerDistP[cp]; if (d4 > d) d = d4;
   return d;
@@ -565,7 +759,7 @@ function variantD1lb(cube) {
   let d = sliceTwistP[tw * 495 + sl];
   const d2 = sliceFlipP[fl * 495 + sl]; if (d2 > d) d = d2;
   const d3 = twistFlipP[tw * 2048 + fl]; if (d3 > d) d = d3;
-  const bd = ball1Lookup(tw * 1013760 + fl * 495 + sl); if (bd > d) d = bd;
+  const bd = ball1Lookup(tw, fl, sl); if (bd > d) d = bd;
   return d;
 }
 function buildVariants(cube) {
@@ -587,7 +781,7 @@ function buildVariants(cube) {
   variants.sort((a, b) => a.lb1 - b.lb1 || a.axis - b.axis || a.inv - b.inv);
   return variants;
 }
-const TOTAL_BUDGET = 19000000; // nodes across all cubes (calibrated in stage 3)
+const TOTAL_BUDGET = 9540000; // nodes across all cubes (calibrated in stage 3)
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -599,13 +793,23 @@ const jobs = ids.map((id) => {
   const lbTotal = Math.max(...variants.map((v) => v.lb1));
   return { id, variants, lbTotal, state: { bestLen: 99, bestMoves: [] } };
 });
+for (const job of jobs) job.vStats = job.variants.map(() => ({ improved: 0, nodes: 0, minLeafTot: 99 }));
 let spent = 0;
 for (const job of jobs) {
   const v = job.variants[0];
-  spent += runVariant(v.cube, 600000, job.state, v.mapBack, false, v.d1lb, v.d1lb + 4).nodes;
+  const initRes = runVariant(v.cube, 600000, job.state, v.mapBack, false, v.d1lb, Math.min(v.d1lb + 4, 12));
+  spent += initRes.nodes;
+  if (initRes.nodes < 600000) {
+    const st0 = job.vStats[0];
+    if (!st0.doneD1) st0.doneD1 = {};
+    for (let dd = v.d1lb; dd <= Math.min(v.d1lb + 4, 12); dd++) st0.doneD1[dd] = 1;
+    st0.leavesAll = initRes.lastLeaves;
+    st0.lastMinLeafTot = initRes.minLeafTot;
+    st0.lastD1 = Math.min(v.d1lb + 4, 12);
+    st0.lastNodes = initRes.nodes;
+  }
   if (job.state.bestLen === 99) spent += runVariant(v.cube, 10000000, job.state, v.mapBack, true, v.d1lb, v.d1lb + 9).nodes;
 }
-for (const job of jobs) job.vStats = job.variants.map(() => ({ improved: 0, nodes: 0, minLeafTot: 99 }));
 const gainW = (job) => {
   const m = job.state.bestLen, gap = m - job.lbTotal;
   return gap <= 0 ? 0 : gap * (10000 / (m * m));
@@ -617,39 +821,125 @@ const variantW = (job, vi) => {
   return w;
 };
 let pool = TOTAL_BUDGET - spent;
-const wOff = [10, 9, 8, 6, 4, 3, 2, 1, 1];
-for (let offset = 0; offset < wOff.length && pool > 0; offset++) {
-  const slots = [];
+const slotScore = (job, vi) => {
+  const st = job.vStats[vi];
+  const lm = st.lastMinLeafTot !== undefined ? st.lastMinLeafTot : 99;
+  let s = gainW(job) * (1 + Math.min(3, (st.leavesAll || 0) / 600));
+  if (lm <= job.state.bestLen - 2) s *= 2;
+  else if (lm <= job.state.bestLen - 1) s *= 1.4;
+  if (st.improved > 0) s *= 1.5;
+  return s;
+};
+const slotScore13 = (job, vi) => {
+  const st = job.vStats[vi];
+  const m = job.state.bestLen;
+  const rate = m >= 21 ? 1.2 : m === 20 ? 0.6 : m === 19 ? 0.15 : m === 18 ? 0.04 : 0.01;
+  const leavesNorm = (st.leavesAll || 0) * Math.pow(7, Math.max(0, 12 - (st.lastD1 || 12)));
+  let s = leavesNorm * rate;
+  const lm = st.lastMinLeafTot !== undefined ? st.lastMinLeafTot : 99;
+  if (lm <= m - 1) s *= 1.3;
+  if (st.improved > 0) s *= 2.0;
+  return s;
+};
+const slotScore13Norm = (job, vi) => {
+  const st = job.vStats[vi];
+  const estM = Math.max(0.9, (st.lastNodes || 60000) * 20 / 1e6);
+  return slotScore13(job, vi) / estM;
+};
+function runSlot(job, vi, d1, chunkCap) {
+  const v = job.variants[vi];
+  const st = job.vStats[vi];
+  const last = st.lastNodes || 0;
+  const gap = Math.max(1, d1 - (st.lastD1 || d1 - 1));
+  const est = Math.max(d1 >= 13 ? 900000 : 60000, last * Math.pow(20, gap));
+  const chunk = Math.min(pool, chunkCap, Math.max(est * 1.3, 60000));
+  if (chunk < 40000) return false;
+  const before = job.state.bestLen;
+  const res = runVariant(v.cube, chunk, job.state, v.mapBack, false, d1, d1);
+  const used = res.nodes;
+  st.improved += Math.max(0, before - job.state.bestLen);
+  st.nodes += used;
+  st.lastNodes = used;
+  st.lastD1 = d1;
+  st.lastCut = used >= chunk;
+  st.leavesAll = res.leavesAll;
+  st.lastLow20 = res.lastLow20;
+  st.lastMinLeafTot = res.minLeafTot;
+  if (res.minLeafTot < st.minLeafTot) st.minLeafTot = res.minLeafTot;
+  if (!st.doneD1) st.doneD1 = {};
+  if (used < chunk) st.doneD1[d1] = 1;
+  pool -= used;
+  return used < chunk;
+}
+function runLevel(d1v, reserve) {
+  let slots = [];
   for (const job of jobs) {
     if (job.state.bestLen <= job.lbTotal) continue;
     job.variants.forEach((v, vi) => {
-      const d1 = v.d1lb + offset;
-      if (d1 > job.state.bestLen - 6) return;
-      if (offset >= 5) {
-        const st = job.vStats[vi];
-        if (!(st.minLeafTot <= job.state.bestLen - 1 || st.improved > 0)) return;
-      }
-      slots.push({ job, v, vi, d1, w: gainW(job) * variantW(job, vi) });
+      if (d1v < v.d1lb || d1v > job.state.bestLen - 6) return;
+      if (job.vStats[vi].doneD1 && job.vStats[vi].doneD1[d1v]) return;
+      slots.push({ job, vi, s: d1v >= 13 ? slotScore13(job, vi) : slotScore(job, vi) });
     });
   }
-  if (slots.length === 0) continue;
-  slots.sort((a, b) => b.w - a.w);
-  const wRest = wOff.slice(offset).reduce((a, b) => a + b, 0);
-  let roundLeft = Math.floor(pool * wOff[offset] / wRest);
-  for (const s of slots) {
-    if (roundLeft <= 0) break;
-    const last = s.job.vStats[s.vi].lastNodes || 0;
-    const est = Math.max(120000, last * 9);
-    const chunk = Math.min(roundLeft, Math.max(est, Math.floor(roundLeft / 3)));
-    const before = s.job.state.bestLen;
-    const res = runVariant(s.v.cube, chunk, s.job.state, s.v.mapBack, false, s.d1, s.d1);
-    const used = res.nodes;
-    s.job.vStats[s.vi].improved += Math.max(0, before - s.job.state.bestLen);
-    s.job.vStats[s.vi].nodes += used;
-    s.job.vStats[s.vi].lastNodes = used;
-    if (res.minLeafTot < s.job.vStats[s.vi].minLeafTot) s.job.vStats[s.vi].minLeafTot = res.minLeafTot;
-    roundLeft -= used; pool -= used;
+  slots.sort((a, b) => b.s - a.s);
+  if (d1v === 12) {
+    const rankOf = new Map();
+    for (const s of slots) {
+      const c = rankOf.get(s.job) || 0;
+      s.rank = c;
+      rankOf.set(s.job, c + 1);
+    }
+    slots.sort((a, b) => (a.rank - b.rank) || (b.s - a.s));
+  } else if (d1v >= 13) {
+    const bestByJob = new Map();
+    for (const s of slots) {
+      const st = s.job.vStats[s.vi];
+      s.leavesNorm = (st.leavesAll || 0) * Math.pow(7, Math.max(0, 12 - (st.lastD1 || 12)));
+      const cur = bestByJob.get(s.job);
+      if (!cur || s.leavesNorm > cur.leavesNorm) bestByJob.set(s.job, s);
+    }
+    const headSet = new Set(bestByJob.values());
+    const head = [], tail = [];
+    for (const s of slots) {
+      if (headSet.has(s)) head.push(s); else tail.push(s);
+    }
+    for (const s of head) s.s = slotScore13Norm(s.job, s.vi);
+    head.sort((a, b) => b.s - a.s);
+    slots = head.concat(tail);
   }
+  const retry = [];
+  for (const s of slots) {
+    if (pool <= reserve) break;
+    if (d1v >= 13 && pool - reserve < 400000) break;
+    if (d1v >= 13) {
+      const st = s.job.vStats[s.vi];
+      const gap = Math.max(1, d1v - (st.lastD1 || d1v - 1));
+      const est = Math.max(900000, (st.lastNodes || 0) * Math.pow(14, gap));
+      if (pool - reserve < est * 0.75) continue;
+    }
+    const done = runSlot(s.job, s.vi, d1v, pool - reserve);
+    if (!done && pool > reserve + 100000) retry.push(s);
+  }
+  for (const s of retry) {
+    if (pool <= reserve) break;
+    runSlot(s.job, s.vi, d1v, pool - reserve);
+  }
+}
+for (let d1v = 7; d1v <= 11 && pool > 0; d1v++) runLevel(d1v, 0);
+runLevel(12, 5890000);
+runLevel(13, 0);
+runLevel(12, 0);
+if (pool > 300000) {
+  let bestSlot = null;
+  for (const job of jobs) {
+    job.variants.forEach((v, vi) => {
+      if (13 > job.state.bestLen - 6) return;
+      if (job.vStats[vi].doneD1 && job.vStats[vi].doneD1[13]) return;
+      const s = slotScore(job, vi);
+      if (!bestSlot || s > bestSlot.s) bestSlot = { job, vi, s };
+    });
+  }
+  if (bestSlot) runSlot(bestSlot.job, bestSlot.vi, 13, pool);
 }
 for (const job of jobs) {
   mkdirSync(join(O, job.id), { recursive: true });
